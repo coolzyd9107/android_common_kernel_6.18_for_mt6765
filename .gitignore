@@ -1,0 +1,11 @@
+out/
+*.ko
+*.o
+*.cmd
+*.mod
+*.mod.c
+Module.symvers
+modules.order
+__pycache__/
+*.pyc
+.DS_Store

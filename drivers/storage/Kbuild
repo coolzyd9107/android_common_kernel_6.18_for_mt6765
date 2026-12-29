@@ -1,0 +1,2 @@
+obj-m += c4-msdc1.o
+c4-msdc1-y := mtk-sd.o

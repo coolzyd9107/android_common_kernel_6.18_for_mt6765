@@ -1,0 +1,4 @@
+obj-m += pinctrl-mt6765-c4.o
+pinctrl-mt6765-c4-y := pinctrl/mtk-eint.o pinctrl/pinctrl-mtk-common-v2.o pinctrl/pinctrl-paris.o pinctrl/pinctrl-mt6765.o
+ccflags-y += -I$(src)/include -DCONFIG_EINT_MTK=1
+

@@ -1,34 +1,16 @@
-name: Build MT6765 Android 17 GKI 6.18 Images
+name: Build KeenPlus C4 (GKI 6.18)
 
-# Main branch intentionally contains ONLY this reusable cloud-build workflow (zero kernel source).
-# Each supported MT6765/MT6762 device maintains its complete kernel/module source tree on its own
-# dedicated branch (e.g., `C4`) with a thin caller `.github/workflows/build-kernel.yml` that invokes
-# this reusable workflow via `workflow_call`.
-#
-# Simultaneously builds and AVB-signs:
-#   - boot_a.img        (32 MiB, header v3, clean ARM64 Zstd GKI 6.18.32 wrapper; user-patchable for KSU)
-#   - vendor_boot_a.img (64 MiB, header v3, 70 KMI-verified modules + DTB + verified vendor overlay)
-#   - vbmeta_a.img      ( 8 MiB, AVB chained boot + vendor_boot + stock descriptors)
+# Thin branch-level caller invoking the single canonical reusable workflow on `main`.
+# New device branches can copy this file verbatim and change only the branch name below.
 
 on:
-  workflow_call:
-    inputs:
-      device_branch:
-        description: "Device source branch to build (e.g. C4)"
-        required: true
-        type: string
-      release_tag:
-        description: "Optional GitHub Release tag (leave empty to only upload workflow artifacts)"
-        required: false
-        default: ""
-        type: string
+  push:
+    branches:
+      - C4
+    paths-ignore:
+      - "README.md"
   workflow_dispatch:
     inputs:
-      device_branch:
-        description: "Device source branch to build (e.g. C4)"
-        required: true
-        default: "C4"
-        type: string
       release_tag:
         description: "Optional GitHub Release tag (leave empty to only upload workflow artifacts)"
         required: false
@@ -40,183 +22,7 @@ permissions:
 
 jobs:
   build:
-    name: Build ${{ inputs.device_branch || 'C4' }} (boot + vendor_boot + vbmeta)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    concurrency:
-      group: mt6765-gki618-${{ inputs.device_branch || 'C4' }}
-      cancel-in-progress: true
-
-    steps:
-      - name: Check out device source branch
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.device_branch || 'C4' }}
-          path: device
-          fetch-depth: 1
-
-      - name: Load device configuration
-        id: cfg
-        run: |
-          set -euo pipefail
-          test -f device/device.env || { echo "::error::device/device.env not found on branch ${{ inputs.device_branch }}"; exit 1; }
-          set -a
-          source device/device.env
-          set +a
-          cat device/device.env >> "$GITHUB_ENV"
-          echo "device_name=${DEVICE_NAME:-${{ inputs.device_branch || 'C4' }}}" >> "$GITHUB_OUTPUT"
-          echo "gki_build_id=${GKI_BUILD_ID}" >> "$GITHUB_OUTPUT"
-          echo "kernel_commit=${KERNEL_COMMIT}" >> "$GITHUB_OUTPUT"
-          echo "clang_commit=${CLANG_COMMIT}" >> "$GITHUB_OUTPUT"
-          echo "rust_commit=${RUST_COMMIT}" >> "$GITHUB_OUTPUT"
-          echo "clang_tools_commit=${CLANG_TOOLS_COMMIT}" >> "$GITHUB_OUTPUT"
-          echo "device_sha=$(git -C device rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
-          echo "GKI_ROOT=${RUNNER_TEMP}/gki-root" >> "$GITHUB_ENV"
-          echo "OUT_DIR=${GITHUB_WORKSPACE}/out" >> "$GITHUB_ENV"
-
-      - name: Check runner disk space
-        run: |
-          set -euo pipefail
-          avail_gb=$(df -BG --output=avail / | tail -n1 | tr -dc "0-9")
-          echo "Available disk space: ${avail_gb} GiB"
-          if [ "${avail_gb:-0}" -lt 15 ]; then
-            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-          fi
-          df -h /
-
-      - name: Install build dependencies
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            bc bison flex libelf-dev libssl-dev \
-            build-essential cpio rsync kmod xz-utils zstd gzip \
-            openssl dwarves python3 nodejs device-tree-compiler curl git
-          dtc --version
-          zstd --version
-          node --version
-          pahole --version
-
-      - name: Cache official GKI artifacts
-        id: cache-gki
-        uses: actions/cache@v4
-        with:
-          path: ${{ env.GKI_ROOT }}/dist
-          key: gki-dist-${{ steps.cfg.outputs.gki_build_id }}
-
-      - name: Fetch official GKI 6.18 artifacts
-        if: steps.cache-gki.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-          mkdir -p "$GKI_ROOT/dist"
-          python3 device/tools/get_gki.py --build-id "$GKI_BUILD_ID" --out "$GKI_ROOT/dist" \
-            Image vmlinux.symvers abi_symbollist.raw gki-info.txt \
-            kernel-headers.tar.gz system_dlkm_staging_archive.tar.gz
-
-      - name: Cache AOSP kernel/common & pinned toolchains
-        id: cache-aosp
-        uses: actions/cache@v4
-        with:
-          path: |
-            ${{ env.GKI_ROOT }}/common
-            ${{ env.GKI_ROOT }}/clang
-            ${{ env.GKI_ROOT }}/rust
-            ${{ env.GKI_ROOT }}/ct
-          key: aosp-tc-${{ steps.cfg.outputs.kernel_commit }}-${{ steps.cfg.outputs.clang_commit }}-${{ steps.cfg.outputs.rust_commit }}-${{ steps.cfg.outputs.clang_tools_commit }}
-
-      - name: Fetch AOSP kernel/common & pinned toolchains
-        if: steps.cache-aosp.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-          bash device/tools/fetch_aosp.sh "$GKI_ROOT" device/device.env
-
-      - name: Prepare KMI-aligned kernel build directory
-        run: |
-          set -euo pipefail
-          bash device/tools/prep_kdir.sh "$GKI_ROOT" device/device.env
-
-      - name: Build boot, vendor_boot, and vbmeta images
-        run: |
-          set -euo pipefail
-          cd device
-          bash ./build.sh
-          ls -lh "$OUT_DIR"
-          cat "$OUT_DIR/SHA256SUMS.txt"
-
-      - name: Write job summary
-        run: |
-          set -euo pipefail
-          RELEASE="$(cat "$GKI_ROOT/dist/kernel.release")"
-          {
-            echo "## ${{ steps.cfg.outputs.device_name }} — Android 17 GKI 6.18 Build"
-            echo ""
-            echo "| Item | Value |"
-            echo "| --- | --- |"
-            echo "| Device branch | \`${{ inputs.device_branch || 'C4' }}\` (\`${{ steps.cfg.outputs.device_sha }}\`) |"
-            echo "| GKI build | \`ab${GKI_BUILD_ID}\` (\`${RELEASE}\`) |"
-            echo "| Toolchain | AOSP \`${CLANG_VERSION}\` + Rust \`${RUST_VERSION}\` |"
-            echo ""
-            echo "### SHA-256 Checksums"
-            echo '```text'
-            cat "$OUT_DIR/SHA256SUMS.txt"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload boot_a, vendor_boot_a, and vbmeta_a artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ steps.cfg.outputs.device_name }}-gki618-${{ steps.cfg.outputs.device_sha }}
-          path: |
-            ${{ env.OUT_DIR }}/boot_a.img
-            ${{ env.OUT_DIR }}/vendor_boot_a.img
-            ${{ env.OUT_DIR }}/vbmeta_a.img
-            ${{ env.OUT_DIR }}/SHA256SUMS.txt
-            ${{ env.OUT_DIR }}/build-report.json
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 30
-
-      - name: Publish GitHub Release (optional)
-        if: ${{ inputs.release_tag != '' }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ inputs.release_tag }}
-        run: |
-          set -euo pipefail
-          RELEASE="$(cat "$GKI_ROOT/dist/kernel.release")"
-          NOTES="$RUNNER_TEMP/release-notes.md"
-          {
-            echo "Automated Android 17 GKI 6.18 build for **${{ steps.cfg.outputs.device_name }}** (branch \`${{ inputs.device_branch || 'C4' }}\` @ \`${{ steps.cfg.outputs.device_sha }}\`)."
-            echo ""
-            echo "- **GKI Release**: \`${RELEASE}\` (\`ab${GKI_BUILD_ID}\`)"
-            echo ""
-            echo "### Flashing (Fastboot, Slot A)"
-            echo '```bash'
-            echo "fastboot flash boot_a boot_a.img"
-            echo "fastboot flash vendor_boot_a vendor_boot_a.img"
-            echo "fastboot flash vbmeta_a vbmeta_a.img"
-            echo "fastboot reboot"
-            echo '```'
-            echo ""
-            echo "### SHA-256"
-            echo '```text'
-            cat "$OUT_DIR/SHA256SUMS.txt"
-            echo '```'
-          } > "$NOTES"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" \
-              "$OUT_DIR/boot_a.img" \
-              "$OUT_DIR/vendor_boot_a.img" \
-              "$OUT_DIR/vbmeta_a.img" \
-              "$OUT_DIR/SHA256SUMS.txt" \
-              "$OUT_DIR/build-report.json" --clobber
-          else
-            gh release create "$TAG" \
-              "$OUT_DIR/boot_a.img" \
-              "$OUT_DIR/vendor_boot_a.img" \
-              "$OUT_DIR/vbmeta_a.img" \
-              "$OUT_DIR/SHA256SUMS.txt" \
-              "$OUT_DIR/build-report.json" \
-              --title "${{ steps.cfg.outputs.device_name }} ${TAG}" \
-              --notes-file "$NOTES"
-          fi
+    uses: coolzyd9107/android_common_kernel_6.18_for_mt6765/.github/workflows/build-kernel.yml@main
+    with:
+      device_branch: ${{ github.ref_name }}
+      release_tag: ${{ inputs.release_tag || '' }}

@@ -1,0 +1,4 @@
+obj-m += c4-lk-drm.o
+c4-lk-drm-y := c4-lk-drm-main.o c4-neon-blit.o
+CFLAGS_c4-neon-blit.o += $(CC_FLAGS_FPU)
+CFLAGS_REMOVE_c4-neon-blit.o += $(CC_FLAGS_NO_FPU)

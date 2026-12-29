@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
+obj-m := usb_f_rndis.o
+usb_f_rndis-y := f_rndis.o rndis.o u_ether.o
+ccflags-y += -include $(src)/private.h -Werror

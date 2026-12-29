@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
+obj-m += mt6577_auxadc.o phy-mtk-tphy.o
+mt6577_auxadc-y := iio/adc/mt6577_auxadc.o
+phy-mtk-tphy-y := phy/mediatek/phy-mtk-tphy.o

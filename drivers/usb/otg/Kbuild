@@ -1,0 +1,33 @@
+
+obj-m += i2c-mt65xx.o
+i2c-mt65xx-y := i2c/i2c-mt65xx.o
+CFLAGS_i2c/i2c-mt65xx.o += -I$(src)/i2c
+
+obj-m += mt6370.o mt6370-adc.o mt6370-charger.o c4-tcpc-mt6370.o
+mt6370-y := mt6370/mt6370.o
+mt6370-adc-y := mt6370/mt6370-adc.o
+mt6370-charger-y := mt6370/mt6370-charger.o
+c4-tcpc-mt6370-y := mt6370/tcpci_local.o mt6370/tcpci_mt6370.o
+CFLAGS_mt6370/mt6370.o += -I$(src)/mt6370
+CFLAGS_mt6370/tcpci_local.o += -Dtcpci_get_tcpm_port=c4_local_tcpci_get_tcpm_port -Dtcpci_irq=c4_local_tcpci_irq -Dtcpci_register_port=c4_local_tcpci_register_port -Dtcpci_unregister_port=c4_local_tcpci_unregister_port
+CFLAGS_mt6370/tcpci_mt6370.o += -Dtcpci_get_tcpm_port=c4_local_tcpci_get_tcpm_port -Dtcpci_irq=c4_local_tcpci_irq -Dtcpci_register_port=c4_local_tcpci_register_port -Dtcpci_unregister_port=c4_local_tcpci_unregister_port
+
+obj-m += c4-i2c5-status.o
+
+obj-m += phy-generic.o musb_hdrc.o mediatek_musb.o
+
+phy-generic-y := usb/phy/phy-generic.o
+musb_hdrc-y := usb/musb/musb_core.o usb/musb/musb_trace.o \
+               usb/musb/musb_gadget.o usb/musb/musb_gadget_ep0.o \
+               usb/musb/musbhsdma.o usb/musb/musb_host.o usb/musb/musb_virthub.o
+musb_hdrc-$(CONFIG_DEBUG_FS) += usb/musb/musb_debugfs.o
+mediatek_musb-y := usb/musb/mediatek.o
+
+# Supply the external USB modules' private Kconfig choices. These do not
+# modify vmlinux, its KMI, or any non-USB translation unit.
+usb-flags := -DCONFIG_USB_MUSB_HDRC_MODULE=1 -DCONFIG_USB_MUSB_DUAL_ROLE=1 \
+             -DCONFIG_USB_MUSB_MEDIATEK_MODULE=1 -DCONFIG_USB_INVENTRA_DMA=1 \
+             -DCONFIG_NOP_USB_XCEIV_MODULE=1
+$(foreach file,$(musb_hdrc-y) $(mediatek_musb-y) $(phy-generic-y),$(eval CFLAGS_$(file) += $(usb-flags)))
+CFLAGS_usb/musb/musb_trace.o += -I$(src)/usb/musb
+

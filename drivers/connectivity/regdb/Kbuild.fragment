@@ -1,0 +1,8 @@
+obj-m += rfkill/
+obj-m += wireless/
+subdir-ccflags-y += -DCONFIG_CFG80211_MODULE=1
+subdir-ccflags-y += -DCONFIG_CFG80211_USE_KERNEL_REGDB_KEYS=1
+subdir-ccflags-y += -DCONFIG_CFG80211_REQUIRE_SIGNED_REGDB=1
+subdir-ccflags-y += -DCONFIG_CFG80211_EXTRA_REGDB_KEYDIR='""'
+subdir-ccflags-y += -DCONFIG_CFG80211_DEFAULT_PS=1
+subdir-ccflags-y += -DCONFIG_CFG80211_CRDA_SUPPORT=1

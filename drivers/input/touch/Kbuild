@@ -1,0 +1,2 @@
+obj-m += c4_touch.o
+c4_touch-y := c4_board.o c4_report.o

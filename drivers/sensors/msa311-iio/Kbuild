@@ -1,0 +1,1 @@
+obj-m += c4-msa311-iio.o

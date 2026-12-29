@@ -1,0 +1,2 @@
+obj-m += c4-emi-check.o
+ccflags-y += -I$(src)

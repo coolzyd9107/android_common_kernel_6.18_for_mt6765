@@ -1,0 +1,1 @@
+obj-m += mtk-efuse.o c4-hwrng.o spi-mt65xx.o pwm-mediatek.o c4-reboot-mode.o

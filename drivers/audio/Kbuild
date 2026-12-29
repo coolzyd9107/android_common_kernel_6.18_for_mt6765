@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-only
+obj-m += snd-soc-c4-afe.o
+snd-soc-c4-afe-y := c4-afe-live.o common/mtk-afe-fe-dai.o common/mtk-afe-platform-driver.o
+obj-m += snd-soc-c4-card.o
+snd-soc-c4-card-y := c4-card-live.o
+obj-m += snd-soc-c4-accdet.o
+snd-soc-c4-accdet-y := c4-accdet-live.o
+obj-m += snd-soc-mt6357.o
+snd-soc-mt6357-y := mt6357.o
+obj-m += mt6359-auxadc.o
+obj-m += mtk-btcvsd.o
