@@ -89,7 +89,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison flex libelf-dev libssl-dev \
+            bc bison flex libelf-dev libdw-dev libssl-dev \
             build-essential cpio rsync kmod xz-utils zstd gzip \
             openssl dwarves python3 nodejs device-tree-compiler curl git
           dtc --version
