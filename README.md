@@ -1,8 +1,10 @@
-# KeenPlus C4 — Android 17 GKI 6.18 (`android17-6`) Kernel & Vendor Module Source (`C4` branch)
+# KeenPlus C4 — Android 17 GKI 6.18 (`android17-6`) Kernel & Vendor Module Source
+
+**English** | [简体中文](README_zh.md)
 
 Complete, self-contained kernel/module source tree and image packaging system for **KeenPlus C4 (MT6762 / MT6765)** running official **Android 17 GKI `6.18.39-android17-6` (KMI Generation 6 / `kg6`)** on AOSP / PixelOS GSI.
 
-> **Branch Structure**: The `main` branch intentionally contains **only** the GitHub Actions cloud-build workflow (`.github/workflows/build-kernel.yml`), repository documentation, and open-source license files — zero kernel source code. Each MT6765/MT6762 device keeps its complete source tree in its own branch (`C4`, etc.).
+> **Branch Structure**: The `main` branch contains **only** the GitHub Actions cloud-build workflow (`.github/workflows/build-kernel.yml`), repository documentation, and open-source license files — zero kernel source code. Each MT6765/MT6762 device keeps its complete source tree in its own branch (`C4`, etc.).
 
 ## Full GKI ABI Alignment & Prebuilt GKI Swappability (`android17-6`, `sublevel >= 39`)
 
@@ -28,7 +30,7 @@ fastboot flash boot_a boot_a_custom.img
 fastboot reboot
 ```
 
-## Hardware Support Status (`c4-r1` / R112-GSI / `kg6`)
+## Hardware Support Status (`c4-r1` / `kg6`)
 
 | Subsystem | Modules / Components | Status |
 | --- | --- | --- |
