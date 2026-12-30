@@ -21,13 +21,17 @@
 
 1. **纯净官方预构建 GKI 内核（`boot_a.img`）**：编译时直接从 Google Android CI（`ci.android.com`）拉取未经修改的官方 GKI `Image`，仅外包轻量 ARM64 Zstd 引导壳以兼容联发科 LK 32 MiB `boot` 分区；ramdisk 为纯净的 `/init -> /system/bin/init`，源码树中不包含任何 KernelSU 或 Root 二进制。
 2. **100% 外围 GKI 模块（`vendor_boot_a.img`）**：所有 SoC 与板级驱动均采用外围编译，并通过 5 重严格 GKI 合规门禁（精确 KMI 符号 CRC、仅允许 `abi_symbollist.raw` 白名单、零 `CONFIG_MODULE_SIG_PROTECT` 名称冲突、零 `KSYM_FLAG_PROTECTED` 导出、完整 `MODVERSIONS`），可直接替换任意同 KMI 且子版本 `>= 6.18.39` 的官方或第三方预构建 GKI 内核，无需重编 `vendor_boot_a.img`。
-3. **一键云编译与发布**：任意设备分支推送或手动触发后，均由 `main` 上的公共工作流自动完成编译、5 重 ABI 校验与 AVB 签名，一次性产出 `boot_a.img`、`vendor_boot_a.img`、`vbmeta_a.img`、`SHA256SUMS.txt` 和 `build-report.json`。
+3. **一键云编译与可选 TWRP 源码集成**：任意设备分支默认构建纯净无 TWRP 的 `boot_a.img`、`vendor_boot_a.img`、`vbmeta_a.img`；勾选 `build_twrp: true` 并填写 `twrp_device_tree_url`（默认指向 KeenPlus C4 设备树仓库，支持填写任意自定义 `.git` 地址）即可在云端从源码编译 TWRP，额外产出 `vendor_boot_a_twrp.img` 与 `vbmeta_a_twrp.img`。
 
 ## 云编译使用方式
 
 1. 打开本仓库的 **Actions** 页面。
 2. 选择 **Build MT6765 Android 17 GKI 6.18 Images**（位于 `main` 分支）或对应设备工作流（如 `C4` 分支的 **Build KeenPlus C4 (GKI 6.18)**）。
-3. 点击 **Run workflow**，填写 `device_branch`（例如 `C4`）；如需自动创建 GitHub Release，可额外填写 `release_tag`（例如 `c4-r1`）。
+3. 点击 **Run workflow** 并按需配置参数：
+   - `device_branch`：目标设备分支（例如 `C4`）。
+   - `build_twrp`：是否同时从源码编译 TWRP 并额外生成 `vendor_boot_a_twrp.img` + `vbmeta_a_twrp.img`（默认 `false`，仅构建纯净原厂 Recovery 版）。
+   - `twrp_device_tree_url`：TWRP 设备树 `.git` 仓库地址（默认 `https://github.com/coolzyd9107/twrp_device_tree_keenplus_c4.git`，可自定义填写其它设备的 `.git` 地址）。
+   - `release_tag`：可选填的 GitHub Release 标签（例如 `c4-r1`）。
 
 ## 适配新设备分支
 
