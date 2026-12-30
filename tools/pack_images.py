@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Pack and AVB-sign boot_a.img, vendor_boot_a.img, and vbmeta_a.img for KeenPlus C4."""
+"""Pack and AVB-sign boot_a.img, vendor_boot_a.img, and vbmeta_a.img for KeenPlus C4.
+Optionally also packs vendor_boot_a_twrp.img and vbmeta_a_twrp.img when --twrp-skeleton is given.
+"""
 import argparse
 import gzip
 import hashlib
 import json
-import os
-import shlex
 import struct
 import subprocess as sp
 import sys
@@ -84,7 +84,6 @@ def build_module_metadata(mod_dir: Path, normal_load: list[str], recovery_load: 
     ko_map = {p.name: p for p in ko_files}
     assert len(ko_map) == 69, f'Expected 69 modules, got {len(ko_map)}'
 
-    # Map normalized module name -> filename.ko
     by_modname = {}
     for p in ko_files:
         mname = run('modinfo', '-F', 'name', p).strip().replace('-', '_')
@@ -122,52 +121,8 @@ def build_vanilla_boot_ramdisk() -> bytes:
     return sp.check_output(['gzip', '-9', '-n', '-c'], input=cpio(entries))
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument('--repo', required=True)
-    ap.add_argument('--kernel', required=True)
-    ap.add_argument('--dtb', required=True)
-    ap.add_argument('--modules-dir', required=True)
-    ap.add_argument('--work-dir', required=True)
-    ap.add_argument('--out-dir', required=True)
-    args = ap.parse_args()
-
-    repo = Path(args.repo).resolve()
-    tools = repo / 'tools'
-    aosp = tools / 'aosp'
-    prebuilt = repo / 'prebuilt'
-    mk = aosp / 'mkbootimg.py'
-    unmk = aosp / 'unpack_bootimg.py'
-    avb = aosp / 'avbtool.py'
-    key = prebuilt / 'testkey_rsa2048.pem'
-    kept_vb = prebuilt / 'vbmeta_kept_descriptors.img'
-
-    sys.path.insert(0, str(tools))
-    from c4_layout import check_layout
-
-    work = Path(args.work_dir).resolve()
-    work.mkdir(parents=True, exist_ok=True)
-    out = Path(args.out_dir).resolve()
-    out.mkdir(parents=True, exist_ok=True)
-
-    kernel_p = Path(args.kernel).resolve()
-    dtb_p = Path(args.dtb).resolve()
-    mod_dir = Path(args.modules_dir).resolve()
-
-    assert dtb_p.read_bytes()[:4] == b'\xd7\xb7\xab\x1e', 'DTB must carry DTBO table header'
-
-    # 1. Boot ramdisk
-    boot_rd = work / 'ramdisk'
-    boot_rd.write_bytes(build_vanilla_boot_ramdisk())
-
-    # 2. Vendor ramdisk (skeleton + 70 freshly built modules + dep/alias/load metadata)
-    normal_load = (tools / 'modules.load').read_text().splitlines()
-    recovery_load = (tools / 'modules.load.recovery').read_text().splitlines()
-    assert len(normal_load) == len(set(normal_load)) == 68
-    assert len(recovery_load) == len(set(recovery_load)) == 36
-    ko_map, dep_blob, alias_blob, softdep_blob = build_module_metadata(mod_dir, normal_load, recovery_load)
-
-    v_entries = dict(records(sp.check_output(['zstd', '-qdc', str(prebuilt / 'vendor_ramdisk_skeleton.cpio.zst')])))
+def build_vendor_ramdisk(skel_path: Path, ko_map, normal_load, recovery_load, alias_blob, dep_blob, softdep_blob):
+    v_entries = dict(records(sp.check_output(['zstd', '-qdc', str(skel_path)])))
     vt = v_entries.pop('TRAILER!!!')
     ino = max(f[0] for f, _ in v_entries.values())
 
@@ -190,13 +145,27 @@ def main() -> None:
         ['zstd', '-q', '--ultra', '-22', '-T0', '-c', '--stream-size=' + str(len(v_raw))],
         input=v_raw,
     )
-    vendor_rd = work / 'vendor_ramdisk'
+    return v_entries, v_raw, v_zst
+
+
+def verify_and_sign_vendor(
+    suffix: str,
+    skel_path: Path,
+    ko_map, normal_load, recovery_load, alias_blob, dep_blob, softdep_blob,
+    mk: Path, unmk: Path, avb: Path, key: Path, pub: Path, kept_vb: Path,
+    kernel_p: Path, boot_rd: Path, dtb_p: Path,
+    work: Path, out: Path, check_layout,
+    write_boot: bool,
+):
+    v_entries, v_raw, v_zst = build_vendor_ramdisk(
+        skel_path, ko_map, normal_load, recovery_load, alias_blob, dep_blob, softdep_blob,
+    )
+    vendor_rd = work / f'vendor_ramdisk{suffix}'
     vendor_rd.write_bytes(v_zst)
 
-    # 3. Pack boot_a.img and vendor_boot_a.img (header v3)
-    boot_img = out / 'boot_a.img'
-    vboot_img = out / 'vendor_boot_a.img'
-    vbmeta_img = out / 'vbmeta_a.img'
+    boot_img = out / 'boot_a.img' if write_boot else work / f'boot_discard{suffix}.img'
+    vboot_img = out / f'vendor_boot_a{suffix}.img'
+    vbmeta_img = out / f'vbmeta_a{suffix}.img'
 
     run(
         'python3', mk,
@@ -222,19 +191,19 @@ def main() -> None:
 
     boot_room = BOOT_SIZE - 69632 - boot_img.stat().st_size
     vboot_room = VBOOT_SIZE - 69632 - vboot_img.stat().st_size
-    assert boot_room > 0 and vboot_room > 0, (boot_room, vboot_room)
+    assert boot_room > 0 and vboot_room > 0, (suffix, boot_room, vboot_room)
 
-    # 4. AVB-sign boot_a.img and vendor_boot_a.img
-    run('python3', avb, 'add_hash_footer', '--image', boot_img,
-        '--partition_name', 'boot', '--partition_size', BOOT_SIZE,
-        '--algorithm', 'SHA256_RSA2048', '--key', key, '--salt', sha(boot_img))
+    if write_boot:
+        run('python3', avb, 'add_hash_footer', '--image', boot_img,
+            '--partition_name', 'boot', '--partition_size', BOOT_SIZE,
+            '--algorithm', 'SHA256_RSA2048', '--key', key, '--salt', sha(boot_img))
+    else:
+        boot_img.unlink(missing_ok=True)
+
     run('python3', avb, 'add_hash_footer', '--image', vboot_img,
         '--partition_name', 'vendor_boot', '--partition_size', VBOOT_SIZE,
         '--algorithm', 'SHA256_RSA2048', '--key', key, '--salt', sha(vboot_img))
 
-    # 5. Build vbmeta_a.img (8 MiB, flags=1, boot chain + vendor_boot + stock descriptors)
-    pub = work / 'testkey.avbpubkey'
-    run('python3', avb, 'extract_public_key', '--key', key, '--output', pub)
     run(
         'python3', avb, 'make_vbmeta_image',
         '--output', vbmeta_img,
@@ -251,8 +220,11 @@ def main() -> None:
     assert len(vb_raw) < VBMETA_SIZE
     vbmeta_img.write_bytes(vb_raw + bytes(VBMETA_SIZE - len(vb_raw)))
 
-    # 6. Full verification: AVB + memory layout + unpack & CPIO roundtrip
-    for pname, pimg in (('boot', boot_img), ('vendor_boot', vboot_img)):
+    # Verification
+    to_verify = [('vendor_boot', vboot_img)]
+    if write_boot:
+        to_verify.insert(0, ('boot', out / 'boot_a.img'))
+    for pname, pimg in to_verify:
         link = work / f'{pname}.img'
         if link.exists() or link.is_symlink():
             link.unlink()
@@ -262,7 +234,8 @@ def main() -> None:
     vb_info = run('python3', avb, 'info_image', '--image', vbmeta_img)
     assert 'Partition Name:        vendor_boot' in vb_info and 'Partition Name:          boot' in vb_info
 
-    assert boot_img.stat().st_size == BOOT_SIZE
+    if write_boot:
+        assert (out / 'boot_a.img').stat().st_size == BOOT_SIZE
     assert vboot_img.stat().st_size == VBOOT_SIZE
     assert vbmeta_img.stat().st_size == VBMETA_SIZE
 
@@ -276,39 +249,123 @@ def main() -> None:
     assert v_hdr[expected_dtb_off:expected_dtb_off + 4] == b'\xd7\xb7\xab\x1e'
     check_layout(kaddr, dtaddr, tags, raddr, ds_hdr, vrs_hdr + boot_rd.stat().st_size)
 
-    ub = work / 'unpack_boot'
-    uv = work / 'unpack_vendor'
-    run('python3', unmk, '--boot_img', boot_img, '--out', ub)
+    if write_boot:
+        ub = work / 'unpack_boot'
+        run('python3', unmk, '--boot_img', out / 'boot_a.img', '--out', ub)
+        assert sha(ub / 'kernel') == sha(kernel_p)
+        assert sha(ub / 'ramdisk') == sha(boot_rd)
+        checked_b = dict(records(gzip.decompress((ub / 'ramdisk').read_bytes())))
+        assert sorted(checked_b) == ['TRAILER!!!', 'init'] and checked_b['init'][1] == b'/system/bin/init', checked_b
+
+    uv = work / f'unpack_vendor{suffix}'
     run('python3', unmk, '--boot_img', vboot_img, '--out', uv)
-    assert sha(ub / 'kernel') == sha(kernel_p)
-    assert sha(ub / 'ramdisk') == sha(boot_rd)
     assert sha(uv / 'dtb') == sha(dtb_p)
     assert sha(uv / 'vendor_ramdisk') == sha(vendor_rd)
-
-    checked_b = dict(records(gzip.decompress((ub / 'ramdisk').read_bytes())))
-    assert sorted(checked_b) == ['TRAILER!!!', 'init'] and checked_b['init'][1] == b'/system/bin/init', checked_b
     checked_v = dict(records(sp.check_output(['zstd', '-qdc', str(uv / 'vendor_ramdisk')])))
     assert set(checked_v) == set(v_entries) and cpio(checked_v) == v_raw
 
+    return {
+        'boot_room': boot_room,
+        'vendor_boot_room': vboot_room,
+        'vendor_ramdisk_bytes': vendor_rd.stat().st_size,
+        'vendor_cpio_entries': len(v_entries),
+        'vboot_sha': sha(vboot_img),
+        'vbmeta_sha': sha(vbmeta_img),
+    }
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--repo', required=True)
+    ap.add_argument('--kernel', required=True)
+    ap.add_argument('--dtb', required=True)
+    ap.add_argument('--modules-dir', required=True)
+    ap.add_argument('--work-dir', required=True)
+    ap.add_argument('--out-dir', required=True)
+    ap.add_argument('--twrp-skeleton', default='', help='Optional TWRP-integrated vendor ramdisk skeleton')
+    args = ap.parse_args()
+
+    repo = Path(args.repo).resolve()
+    tools = repo / 'tools'
+    aosp = tools / 'aosp'
+    prebuilt = repo / 'prebuilt'
+    mk = aosp / 'mkbootimg.py'
+    unmk = aosp / 'unpack_bootimg.py'
+    avb = aosp / 'avbtool.py'
+    key = prebuilt / 'testkey_rsa2048.pem'
+    kept_vb = prebuilt / 'vbmeta_kept_descriptors.img'
+
+    sys.path.insert(0, str(tools))
+    from c4_layout import check_layout
+
+    work = Path(args.work_dir).resolve()
+    work.mkdir(parents=True, exist_ok=True)
+    out = Path(args.out_dir).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+
+    kernel_p = Path(args.kernel).resolve()
+    dtb_p = Path(args.dtb).resolve()
+    mod_dir = Path(args.modules_dir).resolve()
+    assert dtb_p.read_bytes()[:4] == b'\xd7\xb7\xab\x1e', 'DTB must carry DTBO table header'
+
+    boot_rd = work / 'ramdisk'
+    boot_rd.write_bytes(build_vanilla_boot_ramdisk())
+
+    normal_load = (tools / 'modules.load').read_text().splitlines()
+    recovery_load = (tools / 'modules.load.recovery').read_text().splitlines()
+    assert len(normal_load) == len(set(normal_load)) == 68
+    assert len(recovery_load) == len(set(recovery_load)) == 36
+    ko_map, dep_blob, alias_blob, softdep_blob = build_module_metadata(mod_dir, normal_load, recovery_load)
+
+    pub = work / 'testkey.avbpubkey'
+    run('python3', avb, 'extract_public_key', '--key', key, '--output', pub)
+
+    # Standard (TWRP-free stock recovery) build
+    base_res = verify_and_sign_vendor(
+        '', prebuilt / 'vendor_ramdisk_skeleton.cpio.zst',
+        ko_map, normal_load, recovery_load, alias_blob, dep_blob, softdep_blob,
+        mk, unmk, avb, key, pub, kept_vb,
+        kernel_p, boot_rd, dtb_p, work, out, check_layout,
+        write_boot=True,
+    )
+
     report = {
-        'boot_a.img': sha(boot_img),
-        'vendor_boot_a.img': sha(vboot_img),
-        'vbmeta_a.img': sha(vbmeta_img),
+        'boot_a.img': sha(out / 'boot_a.img'),
+        'vendor_boot_a.img': base_res['vboot_sha'],
+        'vbmeta_a.img': base_res['vbmeta_sha'],
         'kernel_sha256': sha(kernel_p),
         'dtb_sha256': sha(dtb_p),
         'kernel_bytes': kernel_p.stat().st_size,
         'boot_ramdisk_bytes': boot_rd.stat().st_size,
-        'vendor_ramdisk_bytes': vendor_rd.stat().st_size,
+        'vendor_ramdisk_bytes': base_res['vendor_ramdisk_bytes'],
         'dtb_bytes': dtb_p.stat().st_size,
-        'boot_room': boot_room,
-        'vendor_boot_room': vboot_room,
+        'boot_room': base_res['boot_room'],
+        'vendor_boot_room': base_res['vendor_boot_room'],
         'total_modules': len(ko_map),
         'normal_modules': len(normal_load),
         'recovery_modules': len(recovery_load),
-        'vendor_cpio_entries': len(v_entries),
+        'vendor_cpio_entries': base_res['vendor_cpio_entries'],
     }
+    sum_files = ['boot_a.img', 'vendor_boot_a.img', 'vbmeta_a.img']
+
+    # Optional TWRP variant
+    if args.twrp_skeleton:
+        twrp_res = verify_and_sign_vendor(
+            '_twrp', Path(args.twrp_skeleton).resolve(),
+            ko_map, normal_load, recovery_load, alias_blob, dep_blob, softdep_blob,
+            mk, unmk, avb, key, pub, kept_vb,
+            kernel_p, boot_rd, dtb_p, work, out, check_layout,
+            write_boot=False,
+        )
+        report['vendor_boot_a_twrp.img'] = twrp_res['vboot_sha']
+        report['vbmeta_a_twrp.img'] = twrp_res['vbmeta_sha']
+        report['twrp_vendor_ramdisk_bytes'] = twrp_res['vendor_ramdisk_bytes']
+        report['twrp_vendor_boot_room'] = twrp_res['vendor_boot_room']
+        report['twrp_vendor_cpio_entries'] = twrp_res['vendor_cpio_entries']
+        sum_files += ['vendor_boot_a_twrp.img', 'vbmeta_a_twrp.img']
+
     (out / 'build-report.json').write_text(json.dumps(report, indent=2) + '\n')
-    sums = ''.join(f"{report[n]}  {n}\n" for n in ('boot_a.img', 'vendor_boot_a.img', 'vbmeta_a.img'))
+    sums = ''.join(f"{report[n]}  {n}\n" for n in sum_files)
     (out / 'SHA256SUMS.txt').write_text(sums)
     print('PASS image pack + AVB verify + layout check:')
     print(sums, end='')

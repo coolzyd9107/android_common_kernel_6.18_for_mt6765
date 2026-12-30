@@ -55,14 +55,15 @@ On PHH-based Android 17 GSIs (such as PixelOS), `Settings -> Phh Treble Settings
 3. **Scroll boost** -> `ON`
 4. **RenderEngine backend** -> `skiaglthreaded`
 
-## Cloud Build (GitHub Actions)
+## Cloud Build (GitHub Actions) & Optional TWRP Integration
 
-- **Automatic**: Every push to branch `C4` triggers `.github/workflows/build-kernel.yml`, which calls the single shared reusable workflow on `main`.
-- **Manual**:
-  1. Open the **Actions** tab on the repository.
-  2. Select **Build KeenPlus C4 (GKI 6.18)** -> **Run workflow** (with **Use workflow from: Branch `C4`**), or run **Build MT6765 Android 17 GKI 6.18 Images** from `main` with `device_branch: C4`.
-  3. Optionally set `release_tag` if you want a GitHub Release published.
-  4. Download the artifact containing `boot_a.img`, `vendor_boot_a.img`, `vbmeta_a.img`, `SHA256SUMS.txt`, and `build-report.json`.
+- **Default Build (`build_twrp: false`)**: Produces clean, TWRP-free images (`boot_a.img`, `vendor_boot_a.img` with stock recovery, and `vbmeta_a.img`). No prebuilt TWRP binaries are stored in this repository.
+- **TWRP Build (`build_twrp: true`)**:
+  1. Open the **Actions** tab and select **Build KeenPlus C4 (GKI 6.18)** -> **Run workflow** (Branch `C4`).
+  2. Enable `build_twrp: true`.
+  3. Keep the default `twrp_device_tree_url` (`https://github.com/coolzyd9107/twrp_device_tree_keenplus_c4.git`) or specify any custom `.git` TWRP device tree repository.
+  4. Optionally set `release_tag` (e.g., `c4-r1`) to publish a GitHub Release automatically.
+  5. Outputs include both clean stock-recovery images (`vendor_boot_a.img` + `vbmeta_a.img`) and freshly compiled TWRP images (`vendor_boot_a_twrp.img` + `vbmeta_a_twrp.img`), sharing the same pure GKI `boot_a.img`.
 
 ## Local Build (Linux / WSL2)
 
@@ -79,21 +80,33 @@ bash tools/fetch_aosp.sh "$GKI_ROOT" device.env
 # 2. Prepare KMI-aligned kernel output directory
 bash tools/prep_kdir.sh "$GKI_ROOT" device.env
 
-# 3. Build generic Zstd kernel stub, DTB, all 69 modules (5-pillar GKI verified), and images
+# 3. Build clean TWRP-free images (optionally pass TWRP_CPIO=/path/to/ramdisk-recovery.cpio to also emit *_twrp.img)
 bash ./build.sh
 ```
 
 Outputs are written to `out/`:
-- `out/boot_a.img` (32 MiB, AVB signed)
-- `out/vendor_boot_a.img` (64 MiB, AVB signed)
+- `out/boot_a.img` (32 MiB, AVB signed, pure official GKI 6.18)
+- `out/vendor_boot_a.img` (64 MiB, AVB signed, stock recovery + 69 modules + DTB)
 - `out/vbmeta_a.img` (8 MiB, AVB signed)
+- `out/vendor_boot_a_twrp.img` & `out/vbmeta_a_twrp.img` (when `TWRP_CPIO` / `build_twrp` is enabled)
 
 ## Flashing (Fastboot, Slot A)
+
+Standard edition (clean stock recovery, no TWRP):
 
 ```bash
 fastboot flash boot_a out/boot_a.img
 fastboot flash vendor_boot_a out/vendor_boot_a.img
 fastboot flash vbmeta_a out/vbmeta_a.img
+fastboot reboot
+```
+
+TWRP edition (GKI 6.18 + TWRP in `vendor_boot_a`, preserving pure swappable GKI `boot_a.img`):
+
+```bash
+fastboot flash boot_a out/boot_a.img
+fastboot flash vendor_boot_a out/vendor_boot_a_twrp.img
+fastboot flash vbmeta_a out/vbmeta_a_twrp.img
 fastboot reboot
 ```
 

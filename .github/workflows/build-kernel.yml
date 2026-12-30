@@ -1,7 +1,8 @@
 name: Build KeenPlus C4 (GKI 6.18)
 
 # Thin branch-level caller invoking the single canonical reusable workflow on `main`.
-# New device branches can copy this file verbatim and change only the branch name below.
+# New device branches can copy this file verbatim and change only the branch name and
+# default TWRP device tree URL below.
 
 on:
   push:
@@ -9,12 +10,28 @@ on:
       - C4
     paths-ignore:
       - "README.md"
+      - "README_zh.md"
   workflow_dispatch:
     inputs:
       release_tag:
         description: "Optional GitHub Release tag (leave empty to only upload workflow artifacts)"
         required: false
         default: ""
+        type: string
+      build_twrp:
+        description: "Also compile TWRP from source (produces vendor_boot_a_twrp.img + vbmeta_a_twrp.img)"
+        required: false
+        default: false
+        type: boolean
+      twrp_device_tree_url:
+        description: "TWRP device tree .git URL (default: KeenPlus C4 TWRP device tree)"
+        required: false
+        default: "https://github.com/coolzyd9107/twrp_device_tree_keenplus_c4.git"
+        type: string
+      twrp_device_tree_branch:
+        description: "TWRP device tree git branch or tag"
+        required: false
+        default: "main"
         type: string
 
 permissions:
@@ -26,3 +43,6 @@ jobs:
     with:
       device_branch: ${{ github.ref_name }}
       release_tag: ${{ inputs.release_tag || '' }}
+      build_twrp: ${{ inputs.build_twrp || false }}
+      twrp_device_tree_url: ${{ inputs.twrp_device_tree_url || 'https://github.com/coolzyd9107/twrp_device_tree_keenplus_c4.git' }}
+      twrp_device_tree_branch: ${{ inputs.twrp_device_tree_branch || 'main' }}

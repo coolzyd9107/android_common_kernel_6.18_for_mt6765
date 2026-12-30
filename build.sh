@@ -335,10 +335,20 @@ print(f'PASS STRICT 5-PILLAR GKI KMI+ABI+SIG_PROTECT verified for all {len(kos)}
 PY
 
 echo "=== [5/5] Packing & AVB-signing boot_a.img, vendor_boot_a.img, and vbmeta_a.img ==="
+PACK_EXTRA=()
+if [[ -n "${TWRP_CPIO:-}" ]]; then
+    echo "  -> integrating freshly built TWRP ramdisk ($TWRP_CPIO) ..."
+    python3 -B "$REPO_ROOT/tools/integrate_twrp.py" \
+        --twrp-cpio "$TWRP_CPIO" \
+        --base-skeleton "$REPO_ROOT/prebuilt/vendor_ramdisk_skeleton.cpio.zst" \
+        --out "$WORK/vendor_ramdisk_skeleton_twrp.cpio.zst"
+    PACK_EXTRA+=(--twrp-skeleton "$WORK/vendor_ramdisk_skeleton_twrp.cpio.zst")
+fi
 python3 -B "$REPO_ROOT/tools/pack_images.py" \
     --repo "$REPO_ROOT" \
     --kernel "$WORK/kernel" \
     --dtb "$WORK/dtb" \
     --modules-dir "$MOD_OUT" \
     --work-dir "$WORK/pack" \
-    --out-dir "$OUT_DIR"
+    --out-dir "$OUT_DIR" \
+    "${PACK_EXTRA[@]}"

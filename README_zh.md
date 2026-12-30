@@ -55,14 +55,15 @@ fastboot reboot
 3. **Scroll boost** → **开启**
 4. **RenderEngine backend** → **`skiaglthreaded`**
 
-## GitHub Actions 云编译
+## GitHub Actions 云编译与可选 TWRP 源码集成
 
-- **自动触发**：向 `C4` 分支推送代码会自动触发 `.github/workflows/build-kernel.yml`，并调用 `main` 分支上的共享云编译工作流。
-- **手动触发**：
-  1. 进入仓库的 **Actions** 页面。
-  2. 选择 **Build KeenPlus C4 (GKI 6.18)** → **Run workflow**（分支选择 `C4`），或在 `main` 分支运行 **Build MT6765 Android 17 GKI 6.18 Images** 并填入 `device_branch: C4`。
-  3. 如需同步发布 GitHub Release，可填写 `release_tag`（如 `c4-r1`）。
-  4. 构建完成后下载包含 `boot_a.img`、`vendor_boot_a.img`、`vbmeta_a.img`、`SHA256SUMS.txt` 与 `build-report.json` 的构建产物。
+- **默认构建（`build_twrp: false`）**：产出纯净不含 TWRP 的镜像（`boot_a.img`、带原厂 Recovery 的 `vendor_boot_a.img` 与 `vbmeta_a.img`）；本仓库源码树不内置任何预编译 TWRP 文件。
+- **带 TWRP 构建（`build_twrp: true`）**：
+  1. 进入仓库 **Actions** 页面，选择 **Build KeenPlus C4 (GKI 6.18)** → **Run workflow**（分支选择 `C4`）。
+  2. 勾选 `build_twrp: true`。
+  3. 保持默认 `twrp_device_tree_url`（`https://github.com/coolzyd9107/twrp_device_tree_keenplus_c4.git`）或自定义填写任意 TWRP 设备树 `.git` 地址。
+  4. 可选填写 `release_tag`（如 `c4-r1`）自动发布 GitHub Release。
+  5. 构建完成后会同时产出纯净原厂 Recovery 版（`vendor_boot_a.img` + `vbmeta_a.img`）和带 TWRP 版（`vendor_boot_a_twrp.img` + `vbmeta_a_twrp.img`），两者共用同一个纯净 GKI `boot_a.img`。
 
 ## 本地编译（Linux / WSL2）
 
@@ -79,21 +80,33 @@ bash tools/fetch_aosp.sh "$GKI_ROOT" device.env
 # 2. 准备与官方 GKI KMI 完全一致的内核构建目录
 bash tools/prep_kdir.sh "$GKI_ROOT" device.env
 
-# 3. 编译 Zstd 引导壳、设备树、全部 69 个模块（5 重 GKI 门禁校验）并打包签名镜像
+# 3. 编译纯净无 TWRP 镜像（如需同时生成带 TWRP 镜像，可传入 TWRP_CPIO=/path/to/ramdisk-recovery.cpio）
 bash ./build.sh
 ```
 
 构建产物位于 `out/` 目录：
-- `out/boot_a.img`（32 MiB，已 AVB 签名）
-- `out/vendor_boot_a.img`（64 MiB，已 AVB 签名）
+- `out/boot_a.img`（32 MiB，已 AVB 签名，纯净官方 GKI 6.18）
+- `out/vendor_boot_a.img`（64 MiB，已 AVB 签名，原厂 Recovery + 69 模块 + DTB）
 - `out/vbmeta_a.img`（8 MiB，已 AVB 签名）
+- `out/vendor_boot_a_twrp.img` 与 `out/vbmeta_a_twrp.img`（启用 `TWRP_CPIO` / `build_twrp` 时额外生成）
 
 ## Fastboot 刷入（A 槽位）
+
+标准纯净版（原厂 Recovery，不含 TWRP）：
 
 ```bash
 fastboot flash boot_a out/boot_a.img
 fastboot flash vendor_boot_a out/vendor_boot_a.img
 fastboot flash vbmeta_a out/vbmeta_a.img
+fastboot reboot
+```
+
+带 TWRP 版（GKI Header v3 架构将 TWRP 集成于 `vendor_boot_a`，后续随意替换官方或 KernelSU 修补的 GKI `boot_a.img` 不会丢失 TWRP）：
+
+```bash
+fastboot flash boot_a out/boot_a.img
+fastboot flash vendor_boot_a out/vendor_boot_a_twrp.img
+fastboot flash vbmeta_a out/vbmeta_a_twrp.img
 fastboot reboot
 ```
 
