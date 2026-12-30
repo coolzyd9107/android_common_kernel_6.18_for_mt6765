@@ -114,7 +114,7 @@ static int constraints(struct board *b)
 	unsigned long rate = clk_get_rate(b->mux);
 	return (regulator_get_voltage(b->rail) >= 800000 && regulator_is_enabled(b->rail) == 1 &&
 		clk_is_match(clk_get_parent(b->mux), b->main) &&
-		rate >= 390000000UL && rate <= 685000000UL &&
+		rate >= 390000000UL && rate <= 900000000UL &&
 		raw_is(b->top, 0x50, 0x83, 1) &&
 		raw_is(b->ap, 0x24c, 1, 1) && raw_is(b->ap, 0x258, 3, 1)) ? 0 : -EHOSTDOWN;
 }
@@ -521,7 +521,8 @@ void c4_pvr_dvfs_bind(struct c4_pvr_resources *res,
 	res->b.dev_node = dev_node;
 	g_c4_pvr_res = res;
 	mutex_unlock(&c4_dvfs_bind_lock);
-	pr_notice("C4-PVR cooperative DVFS ready (cur=%lu Hz)\n", res->b.cur_rate);
+	pr_notice("C4-PVR cooperative DVFS/OC ready (cur=%lu Hz, max=900 MHz)\n",
+		  res->b.cur_rate);
 }
 
 void c4_pvr_dvfs_unbind(struct c4_pvr_resources *res)
@@ -541,7 +542,7 @@ int c4_pvr_set_freq(unsigned long target_hz)
 	struct board *b;
 	int rc = 0;
 
-	if (target_hz < 395000000UL || target_hz > 685000000UL)
+	if (target_hz < 395000000UL || target_hz > 900000000UL)
 		return -EINVAL;
 
 	mutex_lock(&c4_dvfs_bind_lock);
@@ -570,6 +571,7 @@ int c4_pvr_set_freq(unsigned long target_hz)
 		rc = 0;
 	} else {
 		int r2;
+		unsigned long actual;
 
 		rc = clk_set_parent(b->mux, b->sub);
 		if (!rc && !sub_selected(b))
@@ -580,9 +582,19 @@ int c4_pvr_set_freq(unsigned long target_hz)
 		if (!rc)
 			rc = r2;
 		if (!rc) {
-			b->cur_rate = clk_get_rate(b->mux);
+			actual = clk_get_rate(b->mux);
+			b->cur_rate = actual;
 			if (b->timing)
-				b->timing->ui32CoreClockSpeed = (IMG_UINT32)b->cur_rate;
+				b->timing->ui32CoreClockSpeed = (IMG_UINT32)actual;
+			if ((actual > target_hz ? actual - target_hz :
+			     target_hz - actual) > 2000000UL) {
+				unsigned int con1 = 0;
+
+				regmap_read(b->ap, 0x250, &con1);
+				pr_warn_ratelimited("C4-PVR MFGPLL rejected %lu Hz (hw=%lu Hz, con1=0x%08x)\n",
+						    target_hz, actual, con1);
+				rc = -ERANGE;
+			}
 		}
 	}
 	mutex_unlock(&b->lock);

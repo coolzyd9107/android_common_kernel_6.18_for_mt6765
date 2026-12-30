@@ -27,7 +27,7 @@ static void c4_light_event(struct c4_display *d, enum c4_event event, u32 level)
 	lit = d->pwm.active;
 	spin_unlock_irqrestore(&d->pwm_lock, flags);
 	if (changed)
-		dev_notice_ratelimited(d->drm.dev,
+		dev_dbg(d->drm.dev,
 			"C4 PWM committed level=%u duty=%u/1023 en=%u via=%s\n",
 			c4_level(duty), duty, after, event == C4_LEVEL ? "slider" : "frame");
 	if (!ok)

@@ -11,6 +11,7 @@
 #include <linux/io.h>
 #include <linux/leds.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/pm.h>
 #include <linux/spinlock.h>
 #include <linux/of_address.h>
@@ -63,6 +64,14 @@ static_assert(C4_CLAIM_SIZE <= C4_SIZE);
 #define DISP_REG_RDMA_GLOBAL_CON	0x0010
 #define RDMA_ENGINE_EN			BIT(0)
 
+#define C4_FB_CACHE_SLOTS 4
+
+struct c4_fb_vmap_slot {
+	struct drm_framebuffer *fb;
+	struct iosys_map map;
+	u64 last_use;
+};
+
 struct c4_display {
 	struct drm_device drm;
 	struct drm_simple_display_pipe pipe;
@@ -74,6 +83,9 @@ struct c4_display {
 	u64 vsync_ns;
 	u32 row[C4_W];
 	bool first_update;
+	struct mutex fb_cache_lock;
+	struct c4_fb_vmap_slot fb_cache[C4_FB_CACHE_SLOTS];
+	u64 fb_cache_gen;
 	struct hrtimer vblank_timer;
 	spinlock_t vblank_lock;
 	bool vblank_active;
@@ -518,6 +530,68 @@ static int c4_check(struct drm_simple_display_pipe *pipe, struct drm_plane_state
 	return 0;
 }
 
+static int c4_fb_vmap_cached_locked(struct c4_display *d,
+				    struct drm_framebuffer *fb,
+				    struct iosys_map *out)
+{
+	int i, free_idx = -1, lru_idx = 0;
+	u64 oldest = U64_MAX;
+	int ret;
+
+	for (i = 0; i < C4_FB_CACHE_SLOTS; i++) {
+		if (d->fb_cache[i].fb == fb) {
+			d->fb_cache[i].last_use = ++d->fb_cache_gen;
+			*out = d->fb_cache[i].map;
+			return 0;
+		}
+		if (!d->fb_cache[i].fb && free_idx < 0)
+			free_idx = i;
+		if (d->fb_cache[i].fb && d->fb_cache[i].last_use < oldest) {
+			oldest = d->fb_cache[i].last_use;
+			lru_idx = i;
+		}
+	}
+
+	if (free_idx < 0) {
+		drm_gem_fb_vunmap(d->fb_cache[lru_idx].fb, &d->fb_cache[lru_idx].map);
+		d->fb_cache[lru_idx].fb = NULL;
+		memset(&d->fb_cache[lru_idx].map, 0, sizeof(d->fb_cache[lru_idx].map));
+		free_idx = lru_idx;
+	}
+
+	ret = drm_gem_fb_vmap(fb, &d->fb_cache[free_idx].map, NULL);
+	if (ret)
+		return ret;
+
+	d->fb_cache[free_idx].fb = fb;
+	d->fb_cache[free_idx].last_use = ++d->fb_cache_gen;
+	*out = d->fb_cache[free_idx].map;
+	return 0;
+}
+
+static void c4_fb_cache_evict(struct c4_display *d, struct drm_framebuffer *fb)
+{
+	int i;
+
+	mutex_lock(&d->fb_cache_lock);
+	for (i = 0; i < C4_FB_CACHE_SLOTS; i++) {
+		if (d->fb_cache[i].fb && (!fb || d->fb_cache[i].fb == fb)) {
+			drm_gem_fb_vunmap(d->fb_cache[i].fb, &d->fb_cache[i].map);
+			d->fb_cache[i].fb = NULL;
+			memset(&d->fb_cache[i].map, 0, sizeof(d->fb_cache[i].map));
+		}
+	}
+	mutex_unlock(&d->fb_cache_lock);
+}
+
+static void c4_fb_destroy(struct drm_framebuffer *fb)
+{
+	struct c4_display *d = container_of(fb->dev, struct c4_display, drm);
+
+	c4_fb_cache_evict(d, fb);
+	drm_gem_fb_destroy(fb);
+}
+
 static void c4_update(struct drm_simple_display_pipe *pipe,
 		      struct drm_plane_state *old)
 {
@@ -541,13 +615,17 @@ static void c4_update(struct drm_simple_display_pipe *pipe,
 		if (y_start >= y_end)
 			goto out;
 	}
-	ret = drm_gem_fb_vmap(fb, &map, NULL);
+	mutex_lock(&d->fb_cache_lock);
+	ret = c4_fb_vmap_cached_locked(d, fb, &map);
 	if (ret) {
+		mutex_unlock(&d->fb_cache_lock);
 		dev_err_ratelimited(d->drm.dev, "GEM vmap failed %d\n", ret);
 		goto out;
 	}
-	if (WARN_ON_ONCE(map.is_iomem || !map.vaddr))
-		goto unmap;
+	if (WARN_ON_ONCE(map.is_iomem || !map.vaddr)) {
+		mutex_unlock(&d->fb_cache_lock);
+		goto out;
+	}
 
 	swap_rb = fb->format->format == DRM_FORMAT_ABGR8888 ||
 		  fb->format->format == DRM_FORMAT_XBGR8888;
@@ -574,6 +652,7 @@ static void c4_update(struct drm_simple_display_pipe *pipe,
 			memcpy_toio(d->scan + y * d->pitch, d->row, C4_ROW);
 		}
 	}
+	mutex_unlock(&d->fb_cache_lock);
 	/* LK's CFB draws the Orange State text into a separate OVL plane at
 	 * base + one aligned frame. Clear that plane like LK's video_clear_screen
 	 * so its per-pixel alpha is transparent after Android takes over scanout.
@@ -593,8 +672,6 @@ static void c4_update(struct drm_simple_display_pipe *pipe,
 		dev_info(d->drm.dev, "first DRM frame copied, format %p4cc, pitch %u\n",
 			 &fb->format->format, d->pitch);
 	}
-unmap:
-	drm_gem_fb_vunmap(fb, &map);
 out:
 	drm_dev_exit(idx);
 }
@@ -615,7 +692,7 @@ static const u32 c4_formats[] = {
 
 static const struct drm_framebuffer_funcs c4_fb_ops = {
 	.create_handle = drm_gem_fb_create_handle,
-	.destroy = drm_gem_fb_destroy,
+	.destroy = c4_fb_destroy,
 	.dirty = drm_atomic_helper_dirtyfb,
 };
 
@@ -643,7 +720,10 @@ static void c4_commit_tail(struct drm_atomic_state *state)
 	}
 
 	drm_atomic_helper_commit_hw_done(state);
-	drm_atomic_helper_wait_for_vblanks(dev, state);
+	/* c4_update() synchronously copies all pixels into LK VRAM and runs wmb()
+	 * before returning; the GEM framebuffer is never read by scanout DMA, so
+	 * blocking SETCRTC for an extra VBLANK would halve effective framerate.
+	 */
 	drm_atomic_helper_cleanup_planes(dev, state);
 }
 
@@ -682,6 +762,7 @@ static int c4_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, d);
 	d->vsync_ns = C4_VSYNC_NS_FALLBACK;
 	spin_lock_init(&d->vblank_lock);
+	mutex_init(&d->fb_cache_lock);
 	ret = c4_scanout(dev, d);
 	if (ret)
 		return ret;
@@ -733,6 +814,7 @@ static void c4_remove(struct platform_device *pdev)
 	c4_rdma_quiesce(d);
 	hrtimer_cancel(&d->vblank_timer);
 	c4_led_remove(d);
+	c4_fb_cache_evict(d, NULL);
 	drm_dev_unplug(&d->drm);
 	drm_atomic_helper_shutdown(&d->drm);
 }

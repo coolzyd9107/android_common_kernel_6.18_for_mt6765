@@ -1,33 +1,32 @@
 // SPDX-License-Identifier: GPL-2.0
-// Engineering boot test. Only the original Image is passed to Linux.
+// Generic ARM64 4K GKI Zstd decompressor stub for KeenPlus C4.
+// Works with any intact prebuilt GKI Image up to 52 MiB uncompressed / 18 MiB compressed.
 #include <linux/zstd.h>
 #include "filter.h"
 #include "memory.inc"
 static uint64_t area[65536];
 int decode(void){
  const size_t size=(uintptr_t)packed_end-(uintptr_t)packed_data;
- const size_t length=43465216;
  uint32_t *out=(uint32_t *)0x40200000UL;
- if(size!=13612564 || !(packed_data[4]&4U))return 1;
+ if(size<16 || size>0x01200000UL || !(packed_data[4]&4U))return 1;
  if(ZSTD_estimateDCtxSize()>sizeof(area))return 2;
  ZSTD_DCtx *ctx=ZSTD_initStaticDCtx(area,sizeof(area));
  if(!ctx)return 3;
- size_t n=ZSTD_decompressDCtx(ctx,out,length,packed_data,size);
- if(n!=length)return 4;
+ size_t n=ZSTD_decompressDCtx(ctx,out,0x03400000UL,packed_data,size);
+ if(ZSTD_isError(n) || n<64 || n>0x03400000UL || (n&3U))return 4;
  filter(out,n/4,0);
- if(out[14]!=0x644d5241 || out[4]!=0x2a20000 || out[5] || out[6]!=10 || out[7] || out[2] || out[3])return 5;
+ uint64_t img_size=(uint64_t)out[4] | ((uint64_t)out[5]<<32);
+ /* Validate standard ARM64 4K LE GKI Image header (magic=ARM\x64, text_offset=0, flags=0xa) */
+ if(out[14]!=0x644d5241U || out[2] || out[3] ||
+    out[6]!=10U || out[7] || img_size<n || img_size>0x07600000ULL)return 5;
  return 0;
 }
-// A kernel diagnostic cannot be printed before the guest has a console.
-// Treat any internal warning as a fatal decompression failure.
 extern void check_fail(void);
 void __warn_printk(const char *fmt,...){
  (void)fmt;
  check_fail();
  __builtin_unreachable();
 }
-// Normal WBWA memory; EL0 access denied, text RO+X and all data XN.
-// First level index 1 covers the 1 GiB window starting at 0x40000000.
 extern const char text_end[];
 void make_map(void){
  volatile uint64_t *l1=(void*)0x40120000UL;
@@ -41,6 +40,8 @@ void make_map(void){
   uintptr_t addr=0x40000000UL+((uintptr_t)i<<12);
   l3[i]=addr|0x703UL|(addr<(uintptr_t)text_end?(ro|uxn):xn);
  }
- for(unsigned i=1;i<22;i++)l2[i]=(0x40000000UL+((uintptr_t)i<<21))|0x701UL|xn;
- for(unsigned i=24;i<31;i++)l2[i]=(0x40000000UL+((uintptr_t)i<<21))|0x701UL|xn|ro;
+ /* 0x40200000..0x43600000 (52 MiB) RW/XN output buffer */
+ for(unsigned i=1;i<27;i++)l2[i]=(0x40000000UL+((uintptr_t)i<<21))|0x701UL|xn;
+ /* 0x43600000..0x44800000 (18 MiB) RO/XN compressed payload */
+ for(unsigned i=27;i<36;i++)l2[i]=(0x40000000UL+((uintptr_t)i<<21))|0x701UL|xn|ro;
 }

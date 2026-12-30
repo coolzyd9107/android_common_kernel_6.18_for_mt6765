@@ -1,11 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * KeenPlus C4 (MT6762 / MT6765) 2-cluster CPUFreq driver.
+ * KeenPlus C4 (MT6762 / MT6765) 2-cluster CPUFreq + CCI Overclock Driver.
  *
- * Drives cluster 0 (cpu0-3) via APMIXED ARMPLL_L and cluster 1 (cpu4-7) via
- * APMIXED ARMPLL, parking each cluster mux on 26 MHz CLKSQ in MCUCFG
- * (0x10200000 + 0x7a0 / 0x7a4) during PLL retune, while enforcing
- * vsram_proc >= vproc + 100 mV and keeping vproc >= 800 mV (bootloader baseline).
+ * Drives cluster 0 (cpu0-3) via APMIXED ARMPLL_L [900..2205 MHz],
+ * cluster 1 (cpu4-7) via APMIXED ARMPLL [400..1700 MHz], and the shared
+ * CCI coherency bus via APMIXED CCIPLL [658..1200 MHz], parking each clock
+ * mux on 26 MHz CLKSQ in MCUCFG (0x10200000 + 0x7a0/0x7a4/0x7c0) during PLL
+ * retune, while strictly enforcing vsram_proc >= vproc + 100 mV and keeping
+ * vproc >= 800 mV (bootloader baseline).
+ *
+ * Official MediaTek MT6765 DTB OPP12-15 operating points (bounded to C4 HW ceilings):
+ *   - ARMPLL_L: up to 2201 MHz (OPP12=2074, OPP13=2139, top=2201; HW fuse=2205)
+ *   - ARMPLL:   up to 1700 MHz (OPP13=1579, OPP14=1682, top=1700; HW fuse=1700)
+ *   - CCIPLL:   up to 1051 MHz (exact factory OPP12=917, OPP13=955, OPP14=1000, OPP15=1051)
+ *   - Top rail: vproc = 1118.75 mV, vsram_proc = 1218.75 mV (exact factory MT6765 OPP15)
  */
 #include <linux/clk.h>
 #include <linux/cpu.h>
@@ -32,9 +40,9 @@
 #define MUX_ARMPLL		1
 
 #define MIN_VPROC_UV		800000
-#define MAX_VPROC_UV		1150000
+#define MAX_VPROC_UV		1175000
 #define MIN_VSRAM_UV		900000
-#define MAX_VSRAM_UV		1250000
+#define MAX_VSRAM_UV		1275000
 #define VSRAM_VPROC_DIFF_UV	100000
 
 struct c4_cpu_opp {
@@ -42,45 +50,53 @@ struct c4_cpu_opp {
 	unsigned int uv;
 };
 
-/* C4 DTB opp_table0 (cluster 0, cpu0-3) capped at MT6762 2.009 GHz bin */
+/* Cluster 0 (cpu0-3, ARMPLL_L): stock C4 OPPs + MT6765 OPP12/13 + 2201 MHz top */
 static const struct c4_cpu_opp l_opps[] = {
-	{  900000, 600000 },
-	{  979000, 618750 },
-	{ 1085000, 643750 },
-	{ 1218000, 675000 },
-	{ 1351000, 706250 },
-	{ 1484000, 737500 },
-	{ 1617000, 768750 },
-	{ 1814000, 837500 },
-	{ 1879000, 875000 },
-	{ 1944000, 912500 },
-	{ 2009000, 950000 },
+	{  900000,  600000 },
+	{  979000,  618750 },
+	{ 1085000,  643750 },
+	{ 1218000,  675000 },
+	{ 1351000,  706250 },
+	{ 1484000,  737500 },
+	{ 1617000,  768750 },
+	{ 1814000,  837500 },
+	{ 1879000,  875000 },
+	{ 1944000,  912500 },
+	{ 2009000,  950000 },
+	{ 2074000,  987500 },
+	{ 2139000, 1025000 },
+	{ 2201000, 1118750 },
 };
 
-/* C4 DTB opp_table1 (cluster 1, cpu4-7) capped at MT6762 1.491 GHz bin */
+/* Cluster 1 (cpu4-7, ARMPLL): stock C4 OPPs + MT6765 OPP13/14 + 1700 MHz top */
 static const struct c4_cpu_opp ll_opps[] = {
-	{  400000, 600000 },
-	{  501000, 631250 },
-	{  542000, 643750 },
-	{  643000, 675000 },
-	{  745000, 706250 },
-	{  846000, 737500 },
-	{  948000, 768750 },
-	{ 1138000, 837500 },
-	{ 1226000, 875000 },
-	{ 1314000, 912500 },
-	{ 1402000, 950000 },
-	{ 1491000, 987500 },
+	{  400000,  600000 },
+	{  501000,  631250 },
+	{  542000,  643750 },
+	{  643000,  675000 },
+	{  745000,  706250 },
+	{  846000,  737500 },
+	{  948000,  768750 },
+	{ 1138000,  837500 },
+	{ 1226000,  875000 },
+	{ 1314000,  912500 },
+	{ 1402000,  950000 },
+	{ 1491000,  987500 },
+	{ 1579000, 1025000 },
+	{ 1682000, 1068750 },
+	{ 1700000, 1118750 },
 };
 
-/* Stock C4 DTB opp_table2 (CCI bus) safe subset tracking active vproc */
+/* CCI coherency bus OPPs (exact official MT6765 DTB opp_table2 up to OPP15 = 1051 MHz) */
 static const struct c4_cpu_opp cci_opps[] = {
-	{  525000, 706250 },
-	{  592000, 737500 },
-	{  658000, 768750 },
-	{  724000, 800000 },
-	{  801000, 875000 },
-	{  878000, 950000 },
+	{  658000,  768750 },
+	{  724000,  800000 },
+	{  801000,  875000 },
+	{  878000,  950000 },
+	{  917000,  987500 },
+	{  955000, 1025000 },
+	{ 1000000, 1068750 },
+	{ 1051000, 1118750 },
 };
 
 static struct cpufreq_frequency_table l_freq_table[ARRAY_SIZE(l_opps) + 1];
@@ -130,6 +146,7 @@ static int set_voltage_rails(struct c4_cpufreq_ctx *ctx, unsigned int uv)
 				     uv + VSRAM_VPROC_DIFF_UV);
 	int cur_uv = ctx->cur_uv;
 	int cur_sram_uv = ctx->cur_sram_uv;
+	bool raising;
 	int ret;
 
 	if (cur_uv < 0) {
@@ -147,6 +164,8 @@ static int set_voltage_rails(struct c4_cpufreq_ctx *ctx, unsigned int uv)
 
 	if (cur_uv == (int)uv && cur_sram_uv == (int)sram_uv)
 		return 0;
+
+	raising = ((int)uv > cur_uv) || ((int)sram_uv > cur_sram_uv);
 
 	if ((int)uv >= cur_uv || cur_sram_uv < (int)sram_uv) {
 		if (cur_sram_uv != (int)sram_uv) {
@@ -171,29 +190,36 @@ static int set_voltage_rails(struct c4_cpufreq_ctx *ctx, unsigned int uv)
 			ctx->cur_sram_uv = sram_uv;
 		}
 	}
-	usleep_range(40, 80);
+
+	/* Only settle-wait on voltage UP transitions; lowering after PLL slow-down needs no delay */
+	if (raising)
+		usleep_range(30, 55);
 	return 0;
 }
 
 static unsigned int calc_target_cci_khz(const struct c4_cpufreq_ctx *ctx,
 					unsigned int rail_uv)
 {
-	/* Scale CCI coherency bus proportionally to peak cluster frequency,
+	/* Scale CCI coherency bus aggressively with active cluster frequency,
 	 * strictly capped by the active shared vproc voltage rail.
 	 */
 	unsigned int want;
 	size_t i;
 
-	if (ctx->cur_khz[0] >= 1944000)
+	if (ctx->cur_khz[0] >= 2201000 || ctx->cur_khz[1] >= 1700000)
+		want = 1051000;
+	else if (ctx->cur_khz[0] >= 2139000 || ctx->cur_khz[1] >= 1682000)
+		want = 1000000;
+	else if (ctx->cur_khz[0] >= 2074000 || ctx->cur_khz[1] >= 1579000)
+		want = 955000;
+	else if (ctx->cur_khz[0] >= 2009000 || ctx->cur_khz[1] >= 1491000)
+		want = 917000;
+	else if (ctx->cur_khz[0] >= 1879000 || ctx->cur_khz[1] >= 1314000)
 		want = 878000;
-	else if (ctx->cur_khz[0] >= 1814000 || ctx->cur_khz[1] >= 1314000)
+	else if (ctx->cur_khz[0] >= 1617000 || ctx->cur_khz[1] >= 1138000)
 		want = 801000;
-	else if (ctx->cur_khz[0] >= 1484000 || ctx->cur_khz[1] >= 1138000)
-		want = 724000;
-	else if (ctx->cur_khz[0] >= 1218000 || ctx->cur_khz[1] >= 846000)
-		want = 658000;
 	else
-		want = 525000;
+		want = 724000;
 
 	for (i = ARRAY_SIZE(cci_opps); i > 0; i--) {
 		if (cci_opps[i - 1].khz <= want && cci_opps[i - 1].uv <= rail_uv)
@@ -220,7 +246,7 @@ static void c4_cpufreq_update_cci_locked(struct c4_cpufreq_ctx *ctx,
 	v = readl(div_reg);
 	writel((v & ~MUX_MASK) | (MUX_CLKSQ << MUX_SHIFT), div_reg);
 	if (!clk_set_rate(ctx->pll_cci, (unsigned long)target_khz * 1000UL))
-		ctx->cur_cci_khz = target_khz;
+		ctx->cur_cci_khz = clk_get_rate(ctx->pll_cci) / 1000;
 	v = readl(div_reg);
 	writel((v & ~MUX_MASK) | (MUX_ARMPLL << MUX_SHIFT), div_reg);
 }
@@ -375,7 +401,8 @@ static int c4_cpufreq_init(struct cpufreq_policy *policy)
 	}
 
 	policy->clk = ctx->pll[cl];
-	policy->cpuinfo.transition_latency = 1000 * NSEC_PER_USEC;
+	policy->cpuinfo.transition_latency = 500 * NSEC_PER_USEC;
+	policy->transition_delay_us = 2500;
 	policy->cur = c4_cpufreq_get(policy->cpu);
 	c4_cpufreq_register_em(policy, cl);
 	return 0;
@@ -474,7 +501,7 @@ static int c4_cpufreq_probe(struct platform_device *pdev)
 	}
 
 	dev_info(&pdev->dev,
-		 "C4 CPUFreq ready: L(cpu0-3)=%u kHz [900..2009 MHz], LL(cpu4-7)=%u kHz [400..1491 MHz], CCI=%u kHz (dyn=%d), vproc=%d uV, vsram=%d uV\n",
+		 "C4 CPUFreq OC ready: L(cpu0-3)=%u kHz [900..2201 MHz], LL(cpu4-7)=%u kHz [400..1700 MHz], CCI=%u kHz [658..1051 MHz, dyn=%d], vproc=%d uV, vsram=%d uV\n",
 		 ctx->cur_khz[0], ctx->cur_khz[1],
 		 ctx->cur_cci_khz, ctx->cci_enabled ? 1 : 0,
 		 ctx->cur_uv, ctx->cur_sram_uv);
@@ -520,5 +547,5 @@ static struct platform_driver c4_cpufreq_platdrv = {
 };
 module_platform_driver(c4_cpufreq_platdrv);
 
-MODULE_DESCRIPTION("KeenPlus C4 MT6762/MT6765 2-cluster CPUFreq driver");
+MODULE_DESCRIPTION("KeenPlus C4 MT6762/MT6765 2-cluster CPUFreq + CCI OC driver");
 MODULE_LICENSE("GPL");

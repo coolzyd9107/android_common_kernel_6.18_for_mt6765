@@ -82,7 +82,7 @@ def cpio(entries: dict) -> bytes:
 def build_module_metadata(mod_dir: Path, normal_load: list[str], recovery_load: list[str]):
     ko_files = sorted(mod_dir.glob('*.ko'))
     ko_map = {p.name: p for p in ko_files}
-    assert len(ko_map) == 70, f'Expected 70 modules, got {len(ko_map)}'
+    assert len(ko_map) == 69, f'Expected 69 modules, got {len(ko_map)}'
 
     # Map normalized module name -> filename.ko
     by_modname = {}
@@ -163,7 +163,7 @@ def main() -> None:
     # 2. Vendor ramdisk (skeleton + 70 freshly built modules + dep/alias/load metadata)
     normal_load = (tools / 'modules.load').read_text().splitlines()
     recovery_load = (tools / 'modules.load.recovery').read_text().splitlines()
-    assert len(normal_load) == len(set(normal_load)) == 69
+    assert len(normal_load) == len(set(normal_load)) == 68
     assert len(recovery_load) == len(set(recovery_load)) == 36
     ko_map, dep_blob, alias_blob, softdep_blob = build_module_metadata(mod_dir, normal_load, recovery_load)
 

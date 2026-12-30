@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Complete self-contained build script for KeenPlus C4 (MT6762/MT6765) Android 17 GKI 6.18.32.
+# Complete self-contained build script for KeenPlus C4 (MT6762/MT6765) Android 17 GKI 6.18 (KMI 6).
 # Simultaneously builds and AVB-signs boot_a.img, vendor_boot_a.img, and vbmeta_a.img.
 set -euo pipefail
 
@@ -21,7 +21,7 @@ export PATH="$GKI_ROOT/clang/$CLANG_VERSION/bin:$GKI_ROOT/rust/$RUST_VERSION/bin
 export LIBCLANG_PATH="$GKI_ROOT/clang/$CLANG_VERSION/lib"
 export KBUILD_GENDWARFKSYMS_STABLE=1
 
-for req in "$DIST/Image" "$DIST/vmlinux.symvers" "$DIST/abi_symbollist.raw" "$DIST/kernel.release" "$DIST/system_dlkm_staging_archive.tar.gz" "$KDIR/.config" "$KDIR/Module.symvers"; do
+for req in "$DIST/Image" "$DIST/vmlinux.symvers" "$DIST/abi_symbollist.raw" "$DIST/kernel.release" "$KDIR/.config" "$KDIR/Module.symvers" "$KDIR/protected_module_names_list"; do
     test -s "$req" || { echo "ERROR: missing required GKI input: $req" >&2; exit 1; }
 done
 
@@ -91,11 +91,7 @@ pathlib.Path(sys.argv[2]).write_bytes(hdr + entry + raw_dtb)
 print(f'  dtb: {total_size} bytes (fdt={len(raw_dtb)} bytes)')
 PY
 
-echo "=== [3/5] Building 68 out-of-tree modules + extracting 2 GKI system_dlkm modules ==="
-# Extract official GKI zsmalloc.ko + zram.ko
-tar -xzf "$DIST/system_dlkm_staging_archive.tar.gz" -C "$WORK" ./flatten/lib/modules/zsmalloc.ko ./flatten/lib/modules/zram.ko
-cp "$WORK/flatten/lib/modules/zsmalloc.ko" "$WORK/flatten/lib/modules/zram.ko" "$MOD_OUT/"
-
+echo "=== [3/5] Building all 69 out-of-tree modules against strict GKI KMI ABI ==="
 ALL_SYMVERS="$WORK/all.symvers"
 cp "$DIST/vmlinux.symvers" "$ALL_SYMVERS"
 
@@ -131,6 +127,35 @@ build_group() {
         strip_and_collect "$ko"
     done < <(find "$bdir" -name '*.ko' -print0)
 }
+
+# 3.0 ZSMALLOC + ZRAM (2 modules, built cleanly out-of-tree from unmodified ACK sources
+# so zsmalloc exports carry zero KSYM_FLAG_PROTECTED bits and zram loads on ANY prebuilt
+# android17-6 GKI kernel regardless of its ephemeral signing key)
+ZSM_STAGE="$WORK/stage/zsmalloc"
+mkdir -p "$ZSM_STAGE"
+cp "$ACK/mm/zsmalloc.c" "$ZSM_STAGE/"
+cat > "$ZSM_STAGE/Kbuild" <<'EOF'
+obj-m += zsmalloc.o
+ccflags-y += -I$(srctree)/mm
+EOF
+build_group zsmalloc "$ZSM_STAGE"
+ZSM_SYMS="$WORK/build/zsmalloc/Module.symvers"
+
+ZRAM_STAGE="$WORK/stage/zram"
+mkdir -p "$ZRAM_STAGE"
+cp "$ACK/drivers/block/zram/"*.c "$ACK/drivers/block/zram/"*.h "$ZRAM_STAGE/"
+cat > "$ZRAM_STAGE/Kbuild" <<'EOF'
+zram-y := zcomp.o zram_drv.o
+zram-$(CONFIG_ZRAM_BACKEND_LZO) += backend_lzorle.o backend_lzo.o
+zram-$(CONFIG_ZRAM_BACKEND_LZ4) += backend_lz4.o
+zram-$(CONFIG_ZRAM_BACKEND_LZ4HC) += backend_lz4hc.o
+zram-$(CONFIG_ZRAM_BACKEND_ZSTD) += backend_zstd.o
+zram-$(CONFIG_ZRAM_BACKEND_DEFLATE) += backend_deflate.o
+zram-$(CONFIG_ZRAM_BACKEND_842) += backend_842.o
+zram-$(CONFIG_ZRAM_ANDROID_IOCTL) += zram_ioctl.o
+obj-m += zram.o
+EOF
+build_group zram "$ZRAM_STAGE" "$ZSM_SYMS"
 
 # 3.1 Stage 1 (10 modules)
 build_group stage1 "$REPO_ROOT/drivers/stage1"
@@ -174,13 +199,14 @@ build_group gpu_diag "$REPO_ROOT/drivers/gpu/diag"
 build_group video "$REPO_ROOT/drivers/video"
 
 # 3.8 Connectivity (13 modules in strict symbol dependency chain)
-# 3.8a rfkill + cfg80211 (embedded signed wireless-regdb)
+# 3.8a cfg80211 (rfkill-free for CONFIG_MODULE_SIG_PROTECT GKI compatibility + embedded signed wireless-regdb)
 REG_STAGE="$WORK/stage/regdb"
 mkdir -p "$REG_STAGE"
-cp -r "$ACK/net/wireless" "$ACK/net/rfkill" "$REG_STAGE/"
+cp -r "$ACK/net/wireless" "$REG_STAGE/"
 cp "$REPO_ROOT/drivers/connectivity/regdb/Kbuild.fragment" "$REG_STAGE/Kbuild"
+cp "$REPO_ROOT/drivers/connectivity/regdb/no_rfkill.h" "$REG_STAGE/no_rfkill.h"
 python3 -B "$REPO_ROOT/drivers/connectivity/regdb/embed.py" "$REG_STAGE/wireless"
-build_group conn_regdb "$REG_STAGE" "" "CONFIG_CFG80211=m CONFIG_CFG80211_USE_KERNEL_REGDB_KEYS=y"
+build_group conn_regdb "$REG_STAGE" "" "CONFIG_CFG80211=m CONFIG_CFG80211_USE_KERNEL_REGDB_KEYS=y CONFIG_RFKILL=n"
 REG_SYMS="$WORK/build/conn_regdb/Module.symvers"
 
 # 3.8b c4-emi-check
@@ -218,7 +244,8 @@ CONN_SYMS="$CONN_WS/conn/Module.symvers"
 # 3.9 Power / DVFS / Thermal / Battery (7 modules)
 build_group power_cpufreq "$REPO_ROOT/drivers/power/cpufreq"
 build_group power_gpufreq "$REPO_ROOT/drivers/power/gpufreq" "$PVR_SYMS"
-build_group power_perfmgr "$REPO_ROOT/drivers/power/perfmgr"
+GPUFREQ_SYMS="$WORK/build/power_gpufreq/Module.symvers"
+build_group power_perfmgr "$REPO_ROOT/drivers/power/perfmgr" "$GPUFREQ_SYMS"
 build_group power_spm "$REPO_ROOT/drivers/power/spm"
 build_group power_thermal "$REPO_ROOT/drivers/power/thermal" "$CONN_SYMS"
 build_group power_board_ntc "$REPO_ROOT/drivers/power/board-ntc"
@@ -236,42 +263,75 @@ cp "$ACK/drivers/spi/spi-mt65xx.c" "$SOC_STAGE/spi-mt65xx.c"
 cp "$ACK/drivers/pwm/pwm-mediatek.c" "$SOC_STAGE/pwm-mediatek.c"
 build_group soc "$SOC_STAGE"
 
-echo "=== [4/5] Verifying KMI & ABI compliance across all 70 modules ==="
-python3 - "$MOD_OUT" "$ALL_SYMVERS" "$DIST/kernel.release" "$DIST/abi_symbollist.raw" "$REPO_ROOT/tools/check-kmi.mjs" <<'PY'
+echo "=== [4/5] Verifying STRICT 5-pillar GKI KMI + ABI + SIG_PROTECT compliance across all 69 modules ==="
+python3 - "$MOD_OUT" "$ALL_SYMVERS" "$DIST/kernel.release" "$DIST/abi_symbollist.raw" "$KDIR/protected_module_names_list" "$REPO_ROOT/tools/check-kmi.mjs" <<'PY'
 import json, pathlib, subprocess, sys
 
 mod_dir = pathlib.Path(sys.argv[1])
 symvers = pathlib.Path(sys.argv[2])
 release_p = pathlib.Path(sys.argv[3])
 abi_p = pathlib.Path(sys.argv[4])
-checker = pathlib.Path(sys.argv[5])
+prot_p = pathlib.Path(sys.argv[5])
+checker = pathlib.Path(sys.argv[6])
 
 kos = sorted(mod_dir.glob('*.ko'))
-assert len(kos) == 70, f'Expected 70 modules, got {len(kos)}: {[p.name for p in kos]}'
+assert len(kos) == 69, f'Expected 69 modules, got {len(kos)}: {[p.name for p in kos]}'
 
-# Collect all internal out-of-tree exported symbol names from ALL_SYMVERS (excluding vmlinux)
-oot_exports = set()
-for line in symvers.read_text().splitlines():
-    parts = line.split()
-    if len(parts) >= 3 and parts[2] != 'vmlinux':
-        oot_exports.add(parts[1])
-abi = set(abi_p.read_text().split()) | oot_exports | {'module_layout'}
+# Collect exported symbols from ALL 69 OOT modules
+mod_exports = set()
+for ko in kos:
+    nm = subprocess.check_output(['llvm-nm', '--defined-only', str(ko)], text=True)
+    for line in nm.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[2].startswith('__crc_'):
+            mod_exports.add(parts[2][6:])
+
+abi = set(abi_p.read_text().split()) | mod_exports | {'module_layout'}
+prot_basenames = {pathlib.Path(l.strip()).name for l in prot_p.read_text().splitlines() if l.strip()}
 rel = release_p.read_text().strip()
 
-checked = 0
+abi_violations = {}
+prot_violations = []
+kflag_violations = {}
+modver_missing = []
+
 for ko in kos:
-    if ko.name in ('zsmalloc.ko', 'zram.ko'):
-        # Official GKI system_dlkm modules: verify vermagic matches GKI release
-        vm = subprocess.check_output(['modinfo', '-F', 'vermagic', str(ko)], text=True).strip()
-        assert vm.startswith(rel + ' '), f'{ko.name} vermagic mismatch: {vm}'
-        checked += 1
-        continue
+    # Pillar 3: No CONFIG_MODULE_SIG_PROTECT module name collision
+    mname = subprocess.check_output(['modinfo', '-F', 'name', str(ko)], text=True).strip()
+    if mname in prot_basenames or ko.stem in prot_basenames:
+        prot_violations.append((ko.name, mname))
+
+    secs = subprocess.check_output(['llvm-readelf', '-S', str(ko)], text=True)
+
+    # Pillar 4: Zero KSYM_FLAG_PROTECTED (0x02) exports in __kflagstab
+    if '__kflagstab' in secs:
+        kf = mod_dir / '.tmp.kflagstab'
+        subprocess.check_call(['llvm-objcopy', f'--dump-section=__kflagstab={kf}', str(ko)])
+        bad_flags = [i for i, b in enumerate(kf.read_bytes()) if b & 0x02]
+        kf.unlink(missing_ok=True)
+        if bad_flags:
+            kflag_violations[ko.name] = bad_flags
+
+    # Pillar 5: MODVERSIONS present (required for cross-sublevel same_magic())
+    if not (('__version_ext_names' in secs and '__version_ext_crcs' in secs) or '__versions' in secs):
+        modver_missing.append(ko.name)
+
+    # Pillar 2: Strict abi_symbollist.raw allowlist (zero non-ABI vmlinux imports)
+    imps = {l.split()[-1] for l in subprocess.check_output(['llvm-nm', '-u', str(ko)], text=True).splitlines() if l.split()}
+    bad = sorted(imps - abi)
+    if bad:
+        abi_violations[ko.name] = bad
+
+    # Pillar 1: Exact KMI symbol CRC verification
     out = subprocess.check_output(['node', str(checker), str(ko), str(symvers), str(release_p)], text=True)
     res = json.loads(out)
     assert res['staticMatch'] and not res['errors'] and not res['warnings'], (ko.name, res)
-    checked += 1
 
-print(f'PASS KMI verified for all {checked}/70 modules against {rel}')
+assert not prot_violations, f'CONFIG_MODULE_SIG_PROTECT name collisions: {prot_violations}'
+assert not kflag_violations, f'KSYM_FLAG_PROTECTED exports found: {kflag_violations}'
+assert not modver_missing, f'Modules missing MODVERSIONS (sublevel-unsafe): {modver_missing}'
+assert not abi_violations, f'NON-GKI-ABI symbol imports found: {abi_violations}'
+print(f'PASS STRICT 5-PILLAR GKI KMI+ABI+SIG_PROTECT verified for all {len(kos)}/69 modules against {rel}')
 PY
 
 echo "=== [5/5] Packing & AVB-signing boot_a.img, vendor_boot_a.img, and vbmeta_a.img ==="

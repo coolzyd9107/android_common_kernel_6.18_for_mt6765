@@ -29,6 +29,8 @@ void c4_neon_blit_rows(u8 *dst_base, u32 dst_pitch,
 
 		if (swap_rb) {
 			for (off = 0; off < 2880; off += 64) {
+				if (off + 128 < 2880)
+					__builtin_prefetch(s + off + 128, 0, 0);
 				uint8x16_t a0 = vld1q_u8(s + off + 0);
 				uint8x16_t a1 = vld1q_u8(s + off + 16);
 				uint8x16_t a2 = vld1q_u8(s + off + 32);
@@ -50,6 +52,8 @@ void c4_neon_blit_rows(u8 *dst_base, u32 dst_pitch,
 			}
 		} else {
 			for (off = 0; off < 2880; off += 64) {
+				if (off + 128 < 2880)
+					__builtin_prefetch(s + off + 128, 0, 0);
 				uint32x4_t a0 = vld1q_u32((const u32 *)(s + off + 0));
 				uint32x4_t a1 = vld1q_u32((const u32 *)(s + off + 16));
 				uint32x4_t a2 = vld1q_u32((const u32 *)(s + off + 32));

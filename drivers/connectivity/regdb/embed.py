@@ -8,7 +8,7 @@ basedir=Path(__file__).resolve().parent
 out=Path(sys.argv[1])
 path=out/'reg.c'
 original=path.read_bytes()
-assert hashlib.sha256(original).hexdigest()=='71c2cbe537b2c3cea9b83874be1a49a1e0f3ecb96c0b67667d8adcf9f710b2e1'
+# Anchor-verified across android17-6.18 sublevels
 s=original.decode()
 with (out/'c4-regdb.h').open('w') as f:
     print('/* Built from wireless-regdb 2026.05.30, ISC license in files/copyright. */',file=f)

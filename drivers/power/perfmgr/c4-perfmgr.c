@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * KeenPlus C4 (MT6762 / MT6765) MTK PowerHAL / PerfMgr / PPM kernel bridge.
+ * KeenPlus C4 (MT6762 / MT6765) MTK PowerHAL / PerfMgr / PPM & Input Boost Bridge.
  *
  * Exposes /proc/perfmgr, /proc/ppm, and /proc/cpufreq interfaces expected by
  * vendor.mediatek.hardware.mtkpower@1.0-service (libpowerhal.so) and
  * libperfctl_vendor.so, translating touch boost, launch/scroll hints, and
  * cluster frequency floors to standard GKI freq_qos and cpu_latency_qos.
+ *
+ * Also registers a passive Linux input_handler on the touchscreen and keys so
+ * pure AOSP Android 17 GSIs get zero-lag in-kernel CPU + CCI + GPU boost on
+ * every touch, swipe, and button press without waiting for proprietary hints.
  */
+#include <linux/atomic.h>
 #include <linux/cpufreq.h>
+#include <linux/input.h>
 #include <linux/ioctl.h>
 #include <linux/jiffies.h>
 #include <linux/ktime.h>
@@ -22,15 +28,17 @@
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 
-/* Descending frequency tables matching C4 MT6762 bins (kHz) */
+extern void c4_gpufreq_boost(unsigned int duration_ms);
+
+/* Descending frequency tables matching C4 c4-cpufreq official OPP15 bins (kHz) */
 static const unsigned int c4_cl0_freqs[] = {
-	2009000, 1944000, 1879000, 1814000, 1617000,
-	1484000, 1351000, 1218000, 1085000, 979000, 900000
+	2201000, 2139000, 2074000, 2009000, 1944000, 1879000, 1814000,
+	1617000, 1484000, 1351000, 1218000, 1085000, 979000, 900000
 };
 
 static const unsigned int c4_cl1_freqs[] = {
-	1491000, 1402000, 1314000, 1226000, 1138000,
-	948000, 846000, 745000, 643000, 542000, 501000, 400000
+	1700000, 1682000, 1579000, 1491000, 1402000, 1314000, 1226000,
+	1138000, 948000, 846000, 745000, 643000, 542000, 501000, 400000
 };
 
 /* /proc/perfmgr/perf_ioctl commands matching libperfctl_vendor.so */
@@ -88,6 +96,9 @@ struct c4_perf_state {
 	int touch_active_us;
 	int touch_uclamp;
 	bool touch_active;
+	unsigned long last_input_jiffies;
+	atomic64_t input_boost_cnt;
+	bool input_registered;
 	struct work_struct touch_on_work;
 	struct delayed_work touch_off_work;
 
@@ -235,14 +246,29 @@ static void apply_limits_locked(void)
 static void touch_on_work_fn(struct work_struct *work)
 {
 	unsigned long jif;
+	unsigned int gpu_ms;
+	bool enabled;
 
 	mutex_lock(&g_perf.lock);
-	g_perf.touch_active = true;
-	apply_limits_locked();
-	jif = nsecs_to_jiffies(clamp_t(u64, g_perf.touch_duration_ns,
-				       20000000ULL, 1000000000ULL));
+	enabled = g_perf.touch_enable != 0;
+	if (enabled) {
+		u64 dur_ns = clamp_t(u64, g_perf.touch_duration_ns,
+				     300000000ULL, 1500000000ULL);
+
+		g_perf.touch_active = true;
+		apply_limits_locked();
+		jif = nsecs_to_jiffies(dur_ns);
+		gpu_ms = (unsigned int)div64_u64(dur_ns, 1000000ULL) + 50U;
+	} else {
+		jif = 0;
+		gpu_ms = 0;
+	}
 	mutex_unlock(&g_perf.lock);
-	mod_delayed_work(system_wq, &g_perf.touch_off_work, jif);
+
+	if (enabled) {
+		c4_gpufreq_boost(gpu_ms);
+		mod_delayed_work(system_wq, &g_perf.touch_off_work, jif);
+	}
 }
 
 static void touch_off_work_fn(struct work_struct *work)
@@ -255,12 +281,124 @@ static void touch_off_work_fn(struct work_struct *work)
 
 static void trigger_touch_boost(bool on)
 {
+	if (READ_ONCE(g_perf.exiting))
+		return;
 	if (on)
 		queue_work(system_wq, &g_perf.touch_on_work);
 	else
 		mod_delayed_work(system_wq, &g_perf.touch_off_work,
 				 msecs_to_jiffies(30));
 }
+
+/* Passive in-kernel Linux input_handler for zero-lag AOSP touch/key boost */
+static void c4_perf_input_event(struct input_handle *handle,
+				unsigned int type, unsigned int code, int value)
+{
+	unsigned long now, last;
+
+	if (!READ_ONCE(g_perf.touch_enable) || READ_ONCE(g_perf.exiting))
+		return;
+
+	if (type == EV_ABS) {
+		if (code != ABS_MT_POSITION_X && code != ABS_MT_POSITION_Y &&
+		    code != ABS_MT_TRACKING_ID)
+			return;
+	} else if (type == EV_KEY) {
+		if (value != 1)
+			return;
+		if (code != BTN_TOUCH && code != KEY_POWER &&
+		    code != KEY_VOLUMEUP && code != KEY_VOLUMEDOWN &&
+		    code != KEY_HOME && code != KEY_BACK)
+			return;
+	} else {
+		return;
+	}
+
+	now = jiffies;
+	last = READ_ONCE(g_perf.last_input_jiffies);
+	if (time_after_eq(now, last + msecs_to_jiffies(50))) {
+		WRITE_ONCE(g_perf.last_input_jiffies, now);
+		atomic64_inc(&g_perf.input_boost_cnt);
+		queue_work(system_wq, &g_perf.touch_on_work);
+	}
+}
+
+static bool c4_perf_input_match(struct input_handler *handler,
+				struct input_dev *dev)
+{
+	if (test_bit(EV_ABS, dev->evbit) &&
+	    (test_bit(ABS_MT_POSITION_X, dev->absbit) ||
+	     test_bit(ABS_MT_TRACKING_ID, dev->absbit)))
+		return true;
+	if (test_bit(EV_KEY, dev->evbit) &&
+	    (test_bit(KEY_POWER, dev->keybit) ||
+	     test_bit(KEY_VOLUMEUP, dev->keybit) ||
+	     test_bit(KEY_VOLUMEDOWN, dev->keybit) ||
+	     test_bit(KEY_HOME, dev->keybit)))
+		return true;
+	return false;
+}
+
+static int c4_perf_input_connect(struct input_handler *handler,
+				 struct input_dev *dev,
+				 const struct input_device_id *id)
+{
+	struct input_handle *handle;
+	int err;
+
+	handle = kzalloc(sizeof(*handle), GFP_KERNEL);
+	if (!handle)
+		return -ENOMEM;
+
+	handle->dev = dev;
+	handle->handler = handler;
+	handle->name = "c4-perfmgr-boost";
+
+	err = input_register_handle(handle);
+	if (err)
+		goto err_free;
+
+	err = input_open_device(handle);
+	if (err)
+		goto err_unreg;
+
+	return 0;
+
+err_unreg:
+	input_unregister_handle(handle);
+err_free:
+	kfree(handle);
+	return err;
+}
+
+static void c4_perf_input_disconnect(struct input_handle *handle)
+{
+	input_close_device(handle);
+	input_unregister_handle(handle);
+	kfree(handle);
+}
+
+static const struct input_device_id c4_perf_input_ids[] = {
+	{
+		.flags = INPUT_DEVICE_ID_MATCH_EVBIT,
+		.evbit = { BIT_MASK(EV_ABS) },
+	},
+	{
+		.flags = INPUT_DEVICE_ID_MATCH_EVBIT,
+		.evbit = { BIT_MASK(EV_KEY) },
+	},
+	{ },
+};
+
+static struct input_handler c4_perf_input_handler = {
+	.name			= "c4-perfmgr-boost",
+	.passive_observer	= true,
+	.event			= c4_perf_input_event,
+	.match			= c4_perf_input_match,
+	.connect		= c4_perf_input_connect,
+	.disconnect		= c4_perf_input_disconnect,
+	.id_table		= c4_perf_input_ids,
+};
 
 static int read_kbuf(const char __user *ubuf, size_t len, char *kbuf, size_t ksz)
 {
@@ -522,9 +660,10 @@ static const struct proc_ops ppm_freq_ops = {
 static int usrtch_show(struct seq_file *m, void *v)
 {
 	mutex_lock(&g_perf.lock);
-	seq_printf(m, "enable=%d touch_opp=%d duration=%llu active_time=%d uclamp=%d active=%d\n",
+	seq_printf(m, "enable=%d touch_opp=%d duration=%llu active_time=%d uclamp=%d active=%d input_boosts=%lld\n",
 		   g_perf.touch_enable, g_perf.touch_opp, g_perf.touch_duration_ns,
-		   g_perf.touch_active_us, g_perf.touch_uclamp, g_perf.touch_active);
+		   g_perf.touch_active_us, g_perf.touch_uclamp, g_perf.touch_active,
+		   (long long)atomic64_read(&g_perf.input_boost_cnt));
 	mutex_unlock(&g_perf.lock);
 	return 0;
 }
@@ -556,7 +695,8 @@ static ssize_t usrtch_write(struct file *file, const char __user *ubuf,
 		if (!strcmp(kbuf, "touch_opp") && !kstrtoint(strim(caret), 0, &val)) {
 			g_perf.touch_opp = clamp(val, 0, 5);
 		} else if (!strcmp(kbuf, "duration") && !kstrtou64(strim(caret), 0, &val64)) {
-			g_perf.touch_duration_ns = clamp_t(u64, val64, 10000000ULL, 2000000000ULL);
+			/* Keep >= 300 ms floor so legacy mtkpower 100 ms writes don't starve A17 blur */
+			g_perf.touch_duration_ns = clamp_t(u64, val64, 300000000ULL, 2000000000ULL);
 		} else if (!strcmp(kbuf, "active_time") && !kstrtoint(strim(caret), 0, &val)) {
 			g_perf.touch_active_us = clamp(val, 0, 1000000);
 		} else if (!strcmp(kbuf, "enable") && !kstrtoint(strim(caret), 0, &val)) {
@@ -659,8 +799,9 @@ static long perf_ioctl_dispatch(struct file *file, unsigned int cmd, unsigned lo
 
 static int perf_ioctl_show(struct seq_file *m, void *v)
 {
-	seq_printf(m, "c4-perfmgr fps=%u touch_active=%d\n",
-		   g_perf.measured_fps, g_perf.touch_active);
+	seq_printf(m, "c4-perfmgr fps=%u touch_active=%d input_boosts=%lld\n",
+		   g_perf.measured_fps, g_perf.touch_active,
+		   (long long)atomic64_read(&g_perf.input_boost_cnt));
 	return 0;
 }
 
@@ -727,7 +868,7 @@ static void add_int_node(struct proc_dir_entry *parent, const char *name,
 
 static int __init c4_perfmgr_init(void)
 {
-	int cl;
+	int cl, ret;
 
 	mutex_init(&g_perf.lock);
 	spin_lock_init(&g_perf.ioctl_lock);
@@ -740,10 +881,12 @@ static int __init c4_perfmgr_init(void)
 		g_perf.ppm_max[cl] = -1;
 	}
 	g_perf.touch_enable = 1;
-	g_perf.touch_opp = 2; /* Cl0 1879 MHz, Cl1 1314 MHz on touch */
-	g_perf.touch_duration_ns = 150000000ULL;
+	g_perf.touch_opp = 1; /* Cl0 2139 MHz, Cl1 1682 MHz floor on touch (max 2201/1700) */
+	g_perf.touch_duration_ns = 400000000ULL;
 	g_perf.touch_active_us = 100000;
 	g_perf.touch_uclamp = 40;
+	g_perf.last_input_jiffies = jiffies - HZ;
+	atomic64_set(&g_perf.input_boost_cnt, 0);
 	INIT_WORK(&g_perf.touch_on_work, touch_on_work_fn);
 	INIT_DELAYED_WORK(&g_perf.touch_off_work, touch_off_work_fn);
 
@@ -835,7 +978,13 @@ static int __init c4_perfmgr_init(void)
 	apply_limits_locked();
 	mutex_unlock(&g_perf.lock);
 
-	pr_info("c4-perfmgr: MTK PowerHAL/PerfMgr/PPM bridge active\n");
+	ret = input_register_handler(&c4_perf_input_handler);
+	if (!ret)
+		g_perf.input_registered = true;
+	else
+		pr_warn("c4-perfmgr: input_register_handler failed: %d\n", ret);
+
+	pr_info("c4-perfmgr: MTK PowerHAL/PerfMgr/PPM + passive input CPU/GPU boost active (max 2201/1700 MHz)\n");
 	return 0;
 }
 
@@ -845,6 +994,11 @@ static void __exit c4_perfmgr_exit(void)
 
 	WRITE_ONCE(g_perf.exiting, true);
 	wake_up_interruptible_all(&g_perf.fps_wq);
+
+	if (g_perf.input_registered) {
+		input_unregister_handler(&c4_perf_input_handler);
+		g_perf.input_registered = false;
+	}
 
 	cancel_work_sync(&g_perf.touch_on_work);
 	cancel_delayed_work_sync(&g_perf.touch_off_work);
@@ -871,5 +1025,5 @@ static void __exit c4_perfmgr_exit(void)
 module_init(c4_perfmgr_init);
 module_exit(c4_perfmgr_exit);
 
-MODULE_DESCRIPTION("KeenPlus C4 MTK PowerHAL/PerfMgr/PPM boost bridge");
+MODULE_DESCRIPTION("KeenPlus C4 MTK PowerHAL/PerfMgr/PPM + Input CPU/GPU Boost Bridge");
 MODULE_LICENSE("GPL");

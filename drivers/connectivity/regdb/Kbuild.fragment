@@ -1,5 +1,5 @@
-obj-m += rfkill/
 obj-m += wireless/
+subdir-ccflags-y += -include $(src)/no_rfkill.h
 subdir-ccflags-y += -DCONFIG_CFG80211_MODULE=1
 subdir-ccflags-y += -DCONFIG_CFG80211_USE_KERNEL_REGDB_KEYS=1
 subdir-ccflags-y += -DCONFIG_CFG80211_REQUIRE_SIGNED_REGDB=1

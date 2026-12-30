@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: 0BSD
-// Short-lived EL1 identity map for the decoder in the C4 kernel reservation.
-// No MMIO. No device access. The original GKI enters with SCTLR_EL1 restored.
+// Generic short-lived EL1 identity map for the Zstd GKI decoder in the C4
+// kernel reservation. Supports any ARM64 4K GKI Image up to 52 MiB.
+// No MMIO. No device access. The intact GKI Image enters with SCTLR_EL1 restored.
 .section .text.entry,"ax"
 .global entry,check_ok,check_fail,cache_on,cache_off
 entry:
  b start
  .word 0
  .quad 0x80000
- .quad 0x3e00000
+ .quad 0x4780000
  .quad 10
  .zero 24
  .ascii "ARM\x64"
@@ -62,12 +63,12 @@ start:
 cache_on:
  bl decode
  mov w25,w0
- // Clean and invalidate modified working data and output to PoC.
+ // Clean and invalidate modified working data and decompressed output to PoC.
  mov x9,#0x40080000
  mov x10,#0x401e0000
  bl clean
  mov x9,#0x40200000
- mov x10,#0x42c00000
+ mov x10,#0x43600000
  bl clean
  dsb sy
  msr sctlr_el1,x20
