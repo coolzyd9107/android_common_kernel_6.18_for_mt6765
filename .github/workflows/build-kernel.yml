@@ -199,20 +199,23 @@ jobs:
             done
           fi
 
-          export ALLOW_MISSING_DEPENDENCIES=true
-          set +u
-          source build/envsetup.sh
-          lunch "${PRODUCT_NAME}-eng"
-          if grep -q 'BOARD_USES_RECOVERY_AS_BOOT[[:space:]]*:=[[:space:]]*true' "$TWRP_SRC/$DEVICE_PATH/BoardConfig.mk"; then
-            mka -j"$(nproc)" bootimage
-          else
-            mka -j"$(nproc)" recoveryimage
-          fi
-          set -u
-
-          CPIO_PATH="$TWRP_SRC/out/target/product/$PRODUCT_DEVICE/ramdisk-recovery.cpio"
-          test -s "$CPIO_PATH" || { echo "::error::Missing ramdisk-recovery.cpio at $CPIO_PATH"; exit 1; }
-          cp "$CPIO_PATH" "$TWRP_OUT/ramdisk-recovery.cpio"
+          (
+            unset OUT_DIR
+            export ALLOW_MISSING_DEPENDENCIES=true
+            export LC_ALL=C
+            set +u
+            source build/envsetup.sh
+            lunch "${PRODUCT_NAME}-eng"
+            if grep -q 'BOARD_USES_RECOVERY_AS_BOOT[[:space:]]*:=[[:space:]]*true' "$TWRP_SRC/$DEVICE_PATH/BoardConfig.mk"; then
+              mka -j"$(nproc)" bootimage
+            else
+              mka -j"$(nproc)" recoveryimage
+            fi
+            set -u
+            CPIO_PATH="${OUT:-$TWRP_SRC/out/target/product/$PRODUCT_DEVICE}/ramdisk-recovery.cpio"
+            test -s "$CPIO_PATH" || { echo "::error::Missing ramdisk-recovery.cpio at $CPIO_PATH"; exit 1; }
+            cp "$CPIO_PATH" "$TWRP_OUT/ramdisk-recovery.cpio"
+          )
           echo "TWRP_CPIO=$TWRP_OUT/ramdisk-recovery.cpio" >> "$GITHUB_ENV"
           ls -lh "$TWRP_OUT/ramdisk-recovery.cpio"
 
