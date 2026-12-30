@@ -119,7 +119,7 @@ static bool readonly_bind(const Pair& item) {
     unique_fd src(open(item.src,O_CLOEXEC|O_RDONLY|O_NOFOLLOW));
     unique_fd dst(open(item.dest,O_CLOEXEC|O_RDONLY|O_NOFOLLOW));
     return src.ok() && dst.ok() && !fstat(src.get(),&a) && !fstat(dst.get(),&b)
-        && S_ISREG(a.st_mode) && (a.st_mode&07777)==0644 && a.st_dev==b.st_dev
+        && S_ISREG(a.st_mode) && (a.st_mode&07777)==item.mode && (item.mode==0644 || item.mode==0600) && a.st_dev==b.st_dev
         && a.st_ino==b.st_ino && !fstatvfs(dst.get(),&v) && (v.f_flag&flags)==flags;
 }
 static bool attach(int fd, int fail_at=-1) {

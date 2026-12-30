@@ -402,7 +402,7 @@ static int c4_cpufreq_init(struct cpufreq_policy *policy)
 
 	policy->clk = ctx->pll[cl];
 	policy->cpuinfo.transition_latency = 500 * NSEC_PER_USEC;
-	policy->transition_delay_us = 2500;
+	policy->transition_delay_us = 4000;
 	policy->cur = c4_cpufreq_get(policy->cpu);
 	c4_cpufreq_register_em(policy, cl);
 	return 0;

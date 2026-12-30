@@ -1,0 +1,15 @@
+#
+# MAL related services (Begin)
+#
+
+
+service volte_md_status /system/vendor/bin/volte_md_status
+    class core
+    user system
+    group radio log system
+    oneshot
+    disabled
+
+#
+# MAL related services (End)
+#

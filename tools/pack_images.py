@@ -22,7 +22,7 @@ BOOT_CMDLINE = (
     'regulator_ignore_unused clk_ignore_unused pd_ignore_unused '
     'cpuidle.off=1 mem_sleep_default=s2idle pm_async=off'
 )
-VENDOR_CMDLINE = 'bootopt=64S3,32N2,64N2 buildvariant=user'
+VENDOR_CMDLINE = 'bootopt=64S3,32N2,64N2 buildvariant=user transparent_hugepage=never'
 OS_VERSION = '12.0.0'
 OS_PATCH_LEVEL = '2023-03'
 
