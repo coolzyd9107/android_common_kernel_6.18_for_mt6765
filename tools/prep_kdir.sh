@@ -35,10 +35,15 @@ rustc --version
 bindgen --version
 
 make -C common O="$KDIR" KERNELRELEASE="$release" -j"$(nproc)" olddefconfig
-cmp dist/config "$KDIR/.config"
+# Host-environment probe symbols (userspace linker & host pahole version) do not affect
+# kernel ABI/KMI or OOT module codegen; assert all remaining config entries match bit-for-bit.
+HOST_PROBE_RE='^(# )?CONFIG_(CC_CAN_LINK|UAPI_HEADER_TEST|PAHOLE_VERSION)(=| )'
+diff -u <(grep -Ev "$HOST_PROBE_RE" dist/config) <(grep -Ev "$HOST_PROBE_RE" "$KDIR/.config")
 make -C common O="$KDIR" KERNELRELEASE="$release" -j"$(nproc)" modules_prepare
 
-for h in autoconf.h utsrelease.h asm-offsets.h bounds.h; do
+diff -u <(grep -Ev '^#define CONFIG_(CC_CAN_LINK|PAHOLE_VERSION) ' headers/include/generated/autoconf.h) \
+        <(grep -Ev '^#define CONFIG_(CC_CAN_LINK|PAHOLE_VERSION) ' "$KDIR/include/generated/autoconf.h")
+for h in utsrelease.h asm-offsets.h bounds.h; do
     diff -u "headers/include/generated/$h" "$KDIR/include/generated/$h"
 done
 
