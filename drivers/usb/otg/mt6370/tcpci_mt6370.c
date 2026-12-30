@@ -5,7 +5,9 @@
  * Author: ChiYuan Huang <cy_huang@richtek.com>
  */
 
+#include <linux/bitfield.h>
 #include <linux/bits.h>
+#include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/mod_devicetable.h>
@@ -17,12 +19,16 @@
 #include <linux/usb/tcpci.h>
 #include <linux/usb/tcpm.h>
 
-#define MT6370_REG_SYSCTRL8	0x9B
+#define MT6370_REG_BMCIO_RXDZSEL	0x93
+#define MT6370_REG_MT_INT		0x98
+#define MT6370_REG_MT_MASK		0x99
+#define MT6370_REG_BMCIO_RXDZEN		0x9A
+#define MT6370_REG_SYSCTRL8		0x9B
 
-#define MT6370_AUTOIDLE_MASK	BIT(3)
+#define MT6370_AUTOIDLE_MASK		BIT(3)
 
-#define MT6370_VENDOR_ID	0x29CF
-#define MT6370_TCPC_DID_A	0x2170
+#define MT6370_VENDOR_ID		0x29CF
+#define MT6370_TCPC_DID_A		0x2170
 
 struct mt6370_priv {
 	struct device *dev;
@@ -32,19 +38,26 @@ struct mt6370_priv {
 };
 
 static const struct reg_sequence mt6370_reg_init[] = {
-	REG_SEQ(0xA0, 0x1, 1000),
+	REG_SEQ(0xA0, 0x01, 1000),
 	REG_SEQ(0x81, 0x38, 0),
 	REG_SEQ(0x82, 0x82, 0),
 	REG_SEQ(0xBA, 0xFC, 0),
 	REG_SEQ(0xBB, 0x50, 0),
 	REG_SEQ(0x9E, 0x8F, 0),
-	REG_SEQ(0xA1, 0x5, 0),
-	REG_SEQ(0xA2, 0x4, 0),
+	REG_SEQ(0xA1, 0x0A, 0),
+	REG_SEQ(0xA2, 0x04, 0),
 	REG_SEQ(0xA3, 0x4A, 0),
 	REG_SEQ(0xA4, 0x01, 0),
 	REG_SEQ(0x95, 0x01, 0),
 	REG_SEQ(0x80, 0x71, 0),
-	REG_SEQ(0x9B, 0x3A, 1000),
+	REG_SEQ(0x15, 0x82, 0),
+	REG_SEQ(0x1C, 0x00, 0),
+	REG_SEQ(0x1F, 0xFF, 0),
+	REG_SEQ(0x98, 0xFF, 0),
+	REG_SEQ(0x99, 0x00, 0),
+	REG_SEQ(0x9A, 0x00, 0),
+	REG_SEQ(0x93, 0x80, 0),
+	REG_SEQ(0x9B, 0x38, 1000),
 };
 
 static int mt6370_tcpc_init(struct tcpci *tcpci, struct tcpci_data *data)
@@ -65,6 +78,76 @@ static int mt6370_tcpc_init(struct tcpci *tcpci, struct tcpci_data *data)
 		return regmap_write(data->regmap, TCPC_FAULT_CTRL, 0x80);
 
 	return 0;
+}
+
+/*
+ * Richtek MT6370/RT1711H requires ROLE_CTRL with DRP=0 + >=500 us settle
+ * before tcpci_start_toggling writes DRP=1 + LOOK4CONNECTION, otherwise C-to-C
+ * DRP attachment can wedge or raise a spurious CC_STATUS interrupt.
+ */
+static int mt6370_tcpc_start_drp_toggling(struct tcpci *tcpci,
+					  struct tcpci_data *data,
+					  enum typec_cc_status cc)
+{
+	unsigned int reg = 0;
+	int ret;
+
+	switch (cc) {
+	default:
+	case TYPEC_CC_RP_DEF:
+		reg |= FIELD_PREP(TCPC_ROLE_CTRL_RP_VAL, TCPC_ROLE_CTRL_RP_VAL_DEF);
+		break;
+	case TYPEC_CC_RP_1_5:
+		reg |= FIELD_PREP(TCPC_ROLE_CTRL_RP_VAL, TCPC_ROLE_CTRL_RP_VAL_1_5);
+		break;
+	case TYPEC_CC_RP_3_0:
+		reg |= FIELD_PREP(TCPC_ROLE_CTRL_RP_VAL, TCPC_ROLE_CTRL_RP_VAL_3_0);
+		break;
+	}
+
+	if (cc == TYPEC_CC_RD)
+		reg |= FIELD_PREP(TCPC_ROLE_CTRL_CC1, TCPC_ROLE_CTRL_CC_RD) |
+		       FIELD_PREP(TCPC_ROLE_CTRL_CC2, TCPC_ROLE_CTRL_CC_RD);
+	else
+		reg |= FIELD_PREP(TCPC_ROLE_CTRL_CC1, TCPC_ROLE_CTRL_CC_RP) |
+		       FIELD_PREP(TCPC_ROLE_CTRL_CC2, TCPC_ROLE_CTRL_CC_RP);
+
+	ret = regmap_write(data->regmap, TCPC_ROLE_CTRL, reg);
+	if (ret < 0)
+		return ret;
+	usleep_range(500, 1000);
+	return 0;
+}
+
+/*
+ * Match stock MT6370 mt6370_set_polarity / mt6370_get_cc BMC RX dead-zone
+ * selection so PD BMC packets decode reliably on C-to-C 1.5A / 3.0A chargers.
+ */
+static void mt6370_tcpc_tune_bmc_rx(struct mt6370_priv *priv, u8 cc_stat)
+{
+	struct regmap *rmap = priv->tcpci_data.regmap;
+	unsigned int role = 0;
+	bool presenting_rd1, presenting_rd2;
+	u8 c1, c2;
+	bool rp_def_only = false;
+
+	if (regmap_read(rmap, TCPC_ROLE_CTRL, &role))
+		return;
+
+	presenting_rd1 = (cc_stat & TCPC_CC_STATUS_TERM) ||
+			 (FIELD_GET(TCPC_ROLE_CTRL_CC1, role) == TCPC_ROLE_CTRL_CC_RD);
+	presenting_rd2 = (cc_stat & TCPC_CC_STATUS_TERM) ||
+			 (FIELD_GET(TCPC_ROLE_CTRL_CC2, role) == TCPC_ROLE_CTRL_CC_RD);
+	c1 = FIELD_GET(TCPC_CC_STATUS_CC1, cc_stat);
+	c2 = FIELD_GET(TCPC_CC_STATUS_CC2, cc_stat);
+
+	/* Stock: 0x9A=1, 0x93=0x81 only for SNK_DFT (Rp-Default = 1); else 0x9A=0, 0x93=0x80 */
+	if ((presenting_rd1 && c1 == 1 && (!presenting_rd2 || c2 == 0)) ||
+	    (presenting_rd2 && c2 == 1 && (!presenting_rd1 || c1 == 0)))
+		rp_def_only = true;
+
+	regmap_write(rmap, MT6370_REG_BMCIO_RXDZEN, rp_def_only ? 0x01 : 0x00);
+	regmap_write(rmap, MT6370_REG_BMCIO_RXDZSEL, rp_def_only ? 0x81 : 0x80);
 }
 
 static int mt6370_tcpc_set_vconn(struct tcpci *tcpci, struct tcpci_data *data,
@@ -98,6 +181,25 @@ static int mt6370_tcpc_set_vbus(struct tcpci *tcpci, struct tcpci_data *data,
 static irqreturn_t mt6370_irq_handler(int irq, void *dev_id)
 {
 	struct mt6370_priv *priv = dev_id;
+	struct regmap *rmap = priv->tcpci_data.regmap;
+	u16 alert = 0;
+	unsigned int status = 0, mt_int = 0;
+
+	if (!regmap_read(rmap, MT6370_REG_MT_INT, &mt_int) && mt_int)
+		regmap_write(rmap, MT6370_REG_MT_INT, mt_int);
+
+	if (!regmap_raw_read(rmap, TCPC_ALERT, &alert, sizeof(alert)) &&
+	    (alert & TCPC_ALERT_CC_STATUS)) {
+		if (!regmap_read(rmap, TCPC_CC_STATUS, &status)) {
+			if (status & TCPC_CC_STATUS_TOGGLING) {
+				u16 clr = TCPC_ALERT_CC_STATUS;
+
+				regmap_raw_write(rmap, TCPC_ALERT, &clr, sizeof(clr));
+			} else {
+				mt6370_tcpc_tune_bmc_rx(priv, (u8)status);
+			}
+		}
+	}
 
 	return tcpci_irq(priv->tcpci);
 }
@@ -148,10 +250,26 @@ static int mt6370_tcpc_probe(struct platform_device *pdev)
 	if (irq < 0)
 		return irq;
 
-	/* Assign TCPCI feature and ops */
-	priv->tcpci_data.auto_discharge_disconnect = 1;
+	/* Mask alerts while registering TCPC port */
+	{
+		u16 zero = 0;
+
+		regmap_raw_write(priv->tcpci_data.regmap, TCPC_ALERT_MASK,
+				 &zero, sizeof(zero));
+	}
+
+	/*
+	 * Assign TCPCI feature and ops:
+	 * - auto_discharge_disconnect = 0 (matches stock 4.19 & tcpci_rt1711h;
+	 *   MT6371 lacks VBUS_SINK_DISCONNECT_THRESH 0x72 and auto-discharge
+	 *   suppresses CC disconnect detection in tcpm.c).
+	 * - TX_BUF_BYTE_x_hidden = 1 (matches stock atomic block write at 0x51).
+	 */
+	priv->tcpci_data.auto_discharge_disconnect = 0;
+	priv->tcpci_data.TX_BUF_BYTE_x_hidden = 1;
 	priv->tcpci_data.init = mt6370_tcpc_init;
 	priv->tcpci_data.set_vconn = mt6370_tcpc_set_vconn;
+	priv->tcpci_data.start_drp_toggling = mt6370_tcpc_start_drp_toggling;
 
 	priv->vbus = devm_regulator_get_optional(dev, "vbus");
 	if (!IS_ERR(priv->vbus))
@@ -170,6 +288,18 @@ static int mt6370_tcpc_probe(struct platform_device *pdev)
 					IRQF_ONESHOT, dev_name(dev), priv);
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to allocate irq\n");
+
+	/* Re-enable alerts now that threaded IRQ handler is armed */
+	{
+		u16 alert_mask = TCPC_ALERT_TX_SUCCESS | TCPC_ALERT_TX_FAILED |
+				 TCPC_ALERT_TX_DISCARDED | TCPC_ALERT_RX_STATUS |
+				 TCPC_ALERT_RX_HARD_RST | TCPC_ALERT_CC_STATUS |
+				 TCPC_ALERT_POWER_STATUS | TCPC_ALERT_RX_BUF_OVF |
+				 TCPC_ALERT_FAULT;
+
+		regmap_raw_write(priv->tcpci_data.regmap, TCPC_ALERT_MASK,
+				 &alert_mask, sizeof(alert_mask));
+	}
 
 	device_init_wakeup(dev, true);
 	dev_pm_set_wake_irq(dev, irq);

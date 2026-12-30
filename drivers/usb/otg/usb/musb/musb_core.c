@@ -1222,6 +1222,7 @@ void musb_start(struct musb *musb)
 	musb_platform_enable(musb);
 	musb_writeb(regs, MUSB_DEVCTL, devctl);
 }
+EXPORT_SYMBOL_GPL(musb_start);
 
 /*
  * Make the HDRC stop (disable interrupts, etc.);
@@ -2877,7 +2878,7 @@ static int musb_resume(struct device *dev)
 	musb_platform_enable(musb);
 
 	/* session might be disabled in suspend */
-	if (musb->port_mode == MUSB_HOST &&
+	if ((musb->port_mode == MUSB_HOST || is_host_active(musb)) &&
 	    !(musb->ops->quirks & MUSB_PRESERVE_SESSION)) {
 		devctl |= MUSB_DEVCTL_SESSION;
 		musb_writeb(musb->mregs, MUSB_DEVCTL, devctl);

@@ -17,6 +17,7 @@
 
 #define C4_CACHE_NS		(30ULL * NSEC_PER_SEC)
 #define MT6370_PMU_DEV_INFO	0x100
+#define MT6370_PMU_CHG_CTRL1	0x111
 #define MT6370_PMU_CHG_CTRL2	0x112
 #define MT6370_PMU_CHG_CTRL3	0x113
 #define MT6370_PMU_CHG_CTRL4	0x114
@@ -96,7 +97,7 @@ static int c4_refresh_locked(void)
 {
 	struct i2c_client *cl;
 	struct regmap *rmap;
-	unsigned int info = 0, stat = 0, ctrl2 = 0, ctrl3 = 0;
+	unsigned int info = 0, ctrl1 = 0, stat = 0, ctrl2 = 0, ctrl3 = 0;
 	unsigned int v4 = 0, v6 = 0, v7 = 0, v9 = 0;
 	u8 venid;
 	int rc;
@@ -121,10 +122,13 @@ static int c4_refresh_locked(void)
 		goto out_put;
 	}
 
+	rc = regmap_read(rmap, MT6370_PMU_CHG_CTRL1, &ctrl1);
+	if (rc)
+		goto out_put;
 	rc = regmap_read(rmap, MT6370_PMU_CHG_STAT, &stat);
 	if (rc)
 		goto out_put;
-	if (stat & BIT(3)) {
+	if ((ctrl1 & BIT(0)) || (stat & BIT(3))) {
 		/* OTG boost active: do not report as battery charging phase. */
 		rc = -ENODATA;
 		goto out_put;
@@ -239,6 +243,31 @@ int c4_mt6370_peek_settings(u32 *cv_uv, u32 *mivr_uv, u32 *ichg_ua, u32 *ieoc_ua
 	return rc;
 }
 EXPORT_SYMBOL_GPL(c4_mt6370_peek_settings);
+
+bool c4_mt6370_is_otg(void)
+{
+	struct i2c_client *cl;
+	struct regmap *rmap;
+	unsigned int ctrl1 = 0, stat = 0;
+	bool otg = false;
+
+	cl = c4_find_pmu_client();
+	if (!cl)
+		return false;
+
+	rmap = dev_get_regmap(&cl->dev, NULL);
+	if (rmap) {
+		if (regmap_read(rmap, MT6370_PMU_CHG_CTRL1, &ctrl1) == 0 &&
+		    (ctrl1 & BIT(0)))
+			otg = true;
+		else if (regmap_read(rmap, MT6370_PMU_CHG_STAT, &stat) == 0 &&
+			 (stat & BIT(3)))
+			otg = true;
+	}
+	put_device(&cl->dev);
+	return otg;
+}
+EXPORT_SYMBOL_GPL(c4_mt6370_is_otg);
 
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("C4 MT6370 regmap-backed charger telemetry bridge");

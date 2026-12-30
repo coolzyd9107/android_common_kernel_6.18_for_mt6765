@@ -18,6 +18,12 @@
 #include <linux/workqueue.h>
 #include <linux/mutex.h>
 #include "c4_gesture.h"
+static unsigned int double_tap_ms = C4_DOUBLE_MS_DEFAULT;
+module_param(double_tap_ms, uint, 0644);
+MODULE_PARM_DESC(double_tap_ms, "Double-tap Home window in ms (default 160, 0=instant Back)");
+static unsigned int long_press_ms = C4_LONG_MS_DEFAULT;
+module_param(long_press_ms, uint, 0644);
+MODULE_PARM_DESC(long_press_ms, "Long-press Recents threshold in ms (default 450)");
 struct c4_panel {
 	struct mutex serial;
 	struct delayed_work timer;
@@ -129,7 +135,7 @@ static void submit(struct c4_panel *ts, const struct c4_frame *frame, bool valid
 		ts->gesture.phase = IDLE;
 	} else if (back != ts->back) {
 		ts->back = back;
-		c4_action(ts, c4_edge(&ts->gesture, back, jiffies));
+		c4_action(ts, c4_edge_cfg(&ts->gesture, back, jiffies, clamp(double_tap_ms, 0U, 500U), clamp(long_press_ms, 250U, 1500U)));
 		c4_arm(ts);
 	}
 

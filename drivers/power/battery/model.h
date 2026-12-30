@@ -20,14 +20,15 @@ static int c4_curve_valid(const unsigned int *curve)
 /* Normalized depth of discharge from the board's 25 C reference table.
  * DOD values are relative, not a statement of the installed cell's Ah.
  */
-static int c4_percent(const unsigned int *t, int uv)
+/* High-resolution SOC (0..100000 = 0.000%..100.000%) from 25 C OCV table. */
+static int c4_percent_milli(const unsigned int *t, int uv)
 {
 	int i, high, low, drop, dod;
 	const int span = t[C4_CELLS-3];
 	int v = (uv + 50) / 100;
 
 	if (v >= (int)t[1])
-		return 100;
+		return 100000;
 	for (i = 3; i < C4_CELLS; i += 3) {
 		low = t[i+1];
 		if (v < low)
@@ -35,9 +36,33 @@ static int c4_percent(const unsigned int *t, int uv)
 		high = t[i-2];
 		drop = (int)t[i] - (int)t[i-3];
 		dod = (int)t[i-3] + ((high - v) * drop + (high - low) / 2) / (high - low);
-		return ((span - dod) * 100 + span / 2) / span;
+		return (int)(((long long)(span - dod) * 100000LL + span / 2) / span);
 	}
 	return 0;
+}
+
+static inline int c4_percent(const unsigned int *t, int uv)
+{
+	return (c4_percent_milli(t, uv) + 500) / 1000;
+}
+
+/* Effective internal + meter resistance (mOhm) from profile col 2 (0.1 mOhm) + 75 mOhm board. */
+static int c4_rbat_mohm(const unsigned int *t, int uv)
+{
+	int i, v = (uv + 50) / 100;
+	int r_tenth = (int)t[2];
+
+	if (v < (int)t[1]) {
+		r_tenth = (int)t[C4_CELLS - 1];
+		for (i = 3; i < C4_CELLS; i += 3) {
+			if (v >= (int)t[i + 1]) {
+				r_tenth = (int)(t[i - 1] + t[i + 2]) / 2;
+				break;
+			}
+		}
+	}
+	/* Cell R_bat + FG_METER_RESISTANCE (75 mOhm from C4 mtk_gauge DT) */
+	return clamp(r_tenth / 10 + 75, 80, 260);
 }
 
 /* C4 LK and 4.19.191 use the same 10k NTC points at 5 C spacing.

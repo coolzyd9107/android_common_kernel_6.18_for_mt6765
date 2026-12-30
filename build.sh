@@ -162,6 +162,7 @@ build_group stage1 "$REPO_ROOT/drivers/stage1"
 
 # 3.2 Stage 2 (2 modules)
 build_group stage2 "$REPO_ROOT/drivers/stage2"
+STAGE2_SYMS="$WORK/build/stage2/Module.symvers"
 
 # 3.3 Storage SD card (1 module)
 build_group storage "$REPO_ROOT/drivers/storage"
@@ -171,7 +172,7 @@ OTG_STAGE="$WORK/stage/usb_otg"
 mkdir -p "$WORK/stage"
 cp -a "$REPO_ROOT/drivers/usb/otg" "$OTG_STAGE"
 cp "$ACK/drivers/iio/adc/mt6370-adc.c" "$OTG_STAGE/mt6370/mt6370-adc.c"
-build_group usb_otg "$OTG_STAGE"
+build_group usb_otg "$OTG_STAGE" "$STAGE2_SYMS"
 OTG_SYMS="$WORK/build/usb_otg/Module.symvers"
 
 # 3.5 USB Functions (2 modules)

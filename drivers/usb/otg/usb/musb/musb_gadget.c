@@ -165,8 +165,6 @@ __acquires(ep->musb->lock)
 {
 	struct musb_request	*req;
 	struct musb		*musb;
-	int			busy = ep->busy;
-
 	req = to_musb_request(request);
 
 	list_del(&req->list);
@@ -175,7 +173,7 @@ __acquires(ep->musb->lock)
 	musb = req->musb;
 	c4_bulk_activity(musb, ep, request);
 
-	ep->busy = 1;
+	ep->busy++;
 	spin_unlock(&musb->lock);
 
 	if (!dma_mapping_error(&musb->g.dev, request->dma))
@@ -184,7 +182,7 @@ __acquires(ep->musb->lock)
 	trace_musb_req_gb(req);
 	usb_gadget_giveback_request(&req->ep->end_point, &req->request);
 	spin_lock(&musb->lock);
-	ep->busy = busy;
+	ep->busy--;
 }
 
 /* ----------------------------------------------------------------------- */
@@ -199,7 +197,9 @@ static void nuke(struct musb_ep *ep, const int status)
 	struct musb_request	*req = NULL;
 	void __iomem *epio = ep->musb->endpoints[ep->current_epnum].regs;
 
-	ep->busy = 1;
+	ep->busy++;
+	if (ep->current_epnum)
+		cancel_work(&ep->rx_kick);
 
 	if (is_dma_capable() && ep->dma) {
 		struct dma_controller	*c = ep->musb->dma_controller;
@@ -232,6 +232,7 @@ static void nuke(struct musb_ep *ep, const int status)
 		req = list_first_entry(&ep->req_list, struct musb_request, list);
 		musb_g_giveback(ep, &req->request, status);
 	}
+	ep->busy--;
 }
 
 /* ----------------------------------------------------------------------- */
@@ -413,7 +414,9 @@ static void txstate(struct musb *musb, struct musb_request *req)
 	}
 #endif
 
-	if (!use_dma) {
+	if (use_dma) {
+		req->started = 1;
+	} else {
 		/*
 		 * Unmap the dma buffer back to cpu if dma channel
 		 * programming fails
@@ -423,9 +426,11 @@ static void txstate(struct musb *musb, struct musb_request *req)
 		musb_write_fifo(musb_ep->hw_ep, fifo_count,
 				(u8 *) (request->buf + request->actual));
 		request->actual += fifo_count;
-		csr |= MUSB_TXCSR_TXPKTRDY;
-		csr &= ~MUSB_TXCSR_P_UNDERRUN;
+		csr &= ~(MUSB_TXCSR_P_UNDERRUN | MUSB_TXCSR_DMAMODE |
+			 MUSB_TXCSR_DMAENAB | MUSB_TXCSR_AUTOSET);
+		csr |= MUSB_TXCSR_MODE | MUSB_TXCSR_TXPKTRDY;
 		musb_writew(epio, MUSB_TXCSR, csr);
+		req->started = 1;
 	}
 
 	/* host may already have the data when this message shows... */
@@ -498,12 +503,25 @@ void musb_g_tx(struct musb *musb, u8 epnum)
 			csr &= ~(MUSB_TXCSR_DMAENAB | MUSB_TXCSR_P_UNDERRUN |
 				 MUSB_TXCSR_TXPKTRDY | MUSB_TXCSR_AUTOSET);
 			musb_writew(epio, MUSB_TXCSR, csr);
+			/* Per Mentor MUSB guide: clear DMAMODE in a second write */
+			csr &= ~MUSB_TXCSR_DMAMODE;
+			musb_writew(epio, MUSB_TXCSR, csr);
 			/* Ensure writebuffer is empty. */
 			csr = musb_readw(epio, MUSB_TXCSR);
 			request->actual += musb_ep->dma->actual_len;
 			musb_dbg(musb, "TXCSR%d %04x, DMA off, len %zu, req %p",
 				epnum, csr, musb_ep->dma->actual_len, request);
 		}
+
+		/*
+		 * Wait for the last FIFO packet (e.g. loaded by DMA Mode 1)
+		 * to leave the FIFO before issuing a ZLP or giving back the
+		 * request; otherwise a following 0-byte ZLP write (MTP/FFS)
+		 * gets deferred and silently dropped on the next TX IRQ.
+		 */
+		if (req->started && request->actual == request->length &&
+		    (csr & MUSB_TXCSR_TXPKTRDY))
+			return;
 
 		/*
 		 * First, maybe a terminating short packet. Some DMA
@@ -523,9 +541,10 @@ void musb_g_tx(struct musb *musb, u8 epnum)
 			musb_writew(epio, MUSB_TXCSR, MUSB_TXCSR_MODE
 					| MUSB_TXCSR_TXPKTRDY);
 			request->zero = 0;
+			return;
 		}
 
-		if (request->actual == request->length) {
+		if (req->started && request->actual == request->length) {
 			musb_g_giveback(musb_ep, request, 0);
 			/*
 			 * In the giveback function the MUSB lock is
@@ -633,7 +652,7 @@ static void rxstate(struct musb *musb, struct musb_request *req)
 			use_mode_1 = 0;
 
 		if (request->actual < request->length) {
-			if (!is_buffer_mapped(req))
+			if (!fifo_count || !is_buffer_mapped(req))
 				goto buffer_aint_mapped;
 
 			if (musb_dma_inventra(musb)) {
@@ -818,8 +837,13 @@ buffer_aint_mapped:
 
 	/* reach the end or short packet detected */
 	if (request->actual == request->length ||
-	    fifo_count < musb_ep->packet_sz)
+	    fifo_count < musb_ep->packet_sz) {
 		musb_g_giveback(musb_ep, request, 0);
+		musb_ep_select(musb->mregs, epnum);
+		if (musb_ep->desc && !musb_ep->busy && next_request(musb_ep) &&
+		    (musb_readw(epio, MUSB_RXCSR) & MUSB_RXCSR_RXPKTRDY))
+			schedule_work(&musb_ep->rx_kick);
+	}
 }
 
 /*
@@ -1194,6 +1218,32 @@ void musb_free_request(struct usb_ep *ep, struct usb_request *req)
 	kfree(request);
 }
 
+static void musb_ep_rx_kick_work(struct work_struct *work)
+{
+	struct musb_ep *musb_ep = container_of(work, struct musb_ep, rx_kick);
+	struct musb *musb = musb_ep->musb;
+	struct musb_request *req;
+	unsigned long flags;
+	int ret;
+
+	ret = pm_runtime_resume_and_get(musb->controller);
+	if (ret < 0)
+		return;
+
+	spin_lock_irqsave(&musb->lock, flags);
+	if (musb_ep->desc && !musb_ep->busy) {
+		req = next_request(musb_ep);
+		if (req) {
+			musb_ep_select(musb->mregs, musb_ep->current_epnum);
+			rxstate(musb, req);
+		}
+	}
+	spin_unlock_irqrestore(&musb->lock, flags);
+
+	pm_runtime_mark_last_busy(musb->controller);
+	pm_runtime_put_autosuspend(musb->controller);
+}
+
 /*
  * Context: controller locked, IRQs blocked.
  */
@@ -1207,10 +1257,15 @@ void musb_ep_restart(struct musb *musb, struct musb_request *req)
 	if (req->tx) {
 		txstate(musb, req);
 	} else {
+		/*
+		 * Never flush a waiting RX packet already ACKed by hardware
+		 * (fixes commit 3fc137386c46 data loss breaking MTP/f_fs).
+		 * Defer rxstate() to workqueue context so usb_ep_queue()
+		 * never re-enters gadget callbacks synchronously.
+		 */
 		csr = musb_readw(epio, MUSB_RXCSR);
-		csr |= MUSB_RXCSR_FLUSHFIFO | MUSB_RXCSR_P_WZC_BITS;
-		musb_writew(epio, MUSB_RXCSR, csr);
-		musb_writew(epio, MUSB_RXCSR, csr);
+		if (csr & MUSB_RXCSR_RXPKTRDY)
+			schedule_work(&req->ep->rx_kick);
 	}
 }
 
@@ -1264,6 +1319,7 @@ static int musb_gadget_queue(struct usb_ep *ep, struct usb_request *req,
 	request->request.status = -EINPROGRESS;
 	request->epnum = musb_ep->current_epnum;
 	request->tx = musb_ep->is_in;
+	request->started = 0;
 
 	map_dma_buffer(request, musb, musb_ep);
 
@@ -1677,7 +1733,8 @@ static void musb_gadget_work(struct work_struct *work)
 	musb = container_of(work, struct musb, gadget_work.work);
 	pm_runtime_get_sync(musb->controller);
 	spin_lock_irqsave(&musb->lock, flags);
-	musb_pullup(musb, musb->softconnect);
+	if (!is_host_active(musb))
+		musb_pullup(musb, musb->softconnect);
 	spin_unlock_irqrestore(&musb->lock, flags);
 	pm_runtime_mark_last_busy(musb->controller);
 	pm_runtime_put_autosuspend(musb->controller);
@@ -1742,6 +1799,7 @@ init_peripheral_ep(struct musb *musb, struct musb_ep *ep, u8 epnum, int is_in)
 	ep->is_in = is_in;
 
 	INIT_LIST_HEAD(&ep->req_list);
+	INIT_WORK(&ep->rx_kick, musb_ep_rx_kick_work);
 
 	sprintf(ep->name, "ep%d%s", epnum,
 			(!epnum || hw_ep->is_shared_fifo) ? "" : (
@@ -1846,6 +1904,21 @@ err:
 	return status;
 }
 
+static void musb_cancel_rx_kicks(struct musb *musb)
+{
+	u8 epnum;
+
+	for (epnum = 1; epnum < musb->nr_endpoints; epnum++) {
+		struct musb_hw_ep *hw_ep = musb->endpoints + epnum;
+
+		if (hw_ep->is_shared_fifo) {
+			cancel_work_sync(&hw_ep->ep_in.rx_kick);
+		} else if (hw_ep->max_packet_sz_rx) {
+			cancel_work_sync(&hw_ep->ep_out.rx_kick);
+		}
+	}
+}
+
 void musb_gadget_cleanup(struct musb *musb)
 {
 	if (musb->port_mode == MUSB_HOST)
@@ -1853,6 +1926,7 @@ void musb_gadget_cleanup(struct musb *musb)
 
 	cancel_delayed_work_sync(&musb->gadget_work);
 	usb_del_gadget_udc(&musb->g);
+	musb_cancel_rx_kicks(musb);
 	c4_link_cleanup(musb);
 }
 
@@ -1885,6 +1959,12 @@ static int musb_gadget_start(struct usb_gadget *g,
 	musb->gadget_driver = driver;
 
 	spin_lock_irqsave(&musb->lock, flags);
+	if (is_host_active(musb)) {
+		spin_unlock_irqrestore(&musb->lock, flags);
+		pm_runtime_mark_last_busy(musb->controller);
+		pm_runtime_put_autosuspend(musb->controller);
+		return 0;
+	}
 	musb->is_active = 1;
 
 	if (musb->xceiv)
@@ -1934,6 +2014,14 @@ static int musb_gadget_stop(struct usb_gadget *g)
 	spin_lock_irqsave(&musb->lock, flags);
 
 	c4_link_pause(musb, true, "stop");
+	if (is_host_active(musb)) {
+		musb->softconnect = 0;
+		musb->gadget_driver = NULL;
+		spin_unlock_irqrestore(&musb->lock, flags);
+		pm_runtime_mark_last_busy(musb->controller);
+		pm_runtime_put_autosuspend(musb->controller);
+		return 0;
+	}
 	musb_hnp_stop(musb);
 
 	(void) musb_gadget_vbus_draw(&musb->g, 0);
@@ -2074,6 +2162,7 @@ void musb_g_disconnect(struct musb *musb)
 
 	musb->is_active = 0;
 }
+EXPORT_SYMBOL_GPL(musb_g_disconnect);
 
 void musb_g_reset(struct musb *musb)
 __releases(musb->lock)
@@ -2166,6 +2255,7 @@ void c4_musb_pm_suspend(struct musb *musb)
 	}
 	spin_unlock_irqrestore(&musb->lock, flags);
 	c4_link_suspend_sync(musb);
+	musb_cancel_rx_kicks(musb);
 	if (was_connected) {
 		(void)musb_gadget_vbus_draw(&musb->g, 0);
 		if (drv && drv->disconnect)

@@ -19,6 +19,7 @@
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/unaligned.h>
+#include <linux/wait.h>
 #include <asm/simd.h>
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
@@ -53,7 +54,9 @@ void c4_neon_blit_rows(u8 *dst_base, u32 dst_pitch,
  */
 #define C4_CFB_OFFSET C4_MAX_SCAN
 #define C4_CFB_SIZE (C4_ROW * C4_H)
-#define C4_CLAIM_SIZE (C4_CFB_OFFSET + C4_CFB_SIZE)
+#define C4_BUF1_OFFSET 0x720000U
+#define C4_CLAIM_SIZE (C4_BUF1_OFFSET + C4_MAX_SCAN)
+static_assert(C4_CFB_OFFSET + C4_CFB_SIZE <= C4_BUF1_OFFSET);
 static_assert(C4_CLAIM_SIZE <= C4_SIZE);
 
 #define C4_VSYNC_NS_FALLBACK 17937220ULL
@@ -61,8 +64,15 @@ static_assert(C4_CLAIM_SIZE <= C4_SIZE);
 #define DISP_REG_RDMA_INT_ENABLE	0x0000
 #define DISP_REG_RDMA_INT_STATUS	0x0004
 #define RDMA_FRAME_START_INT		BIT(1)
+#define RDMA_FRAME_END_INT		BIT(2)
 #define DISP_REG_RDMA_GLOBAL_CON	0x0010
 #define RDMA_ENGINE_EN			BIT(0)
+
+#define DISP_REG_OVL_EN			0x000c
+#define DISP_REG_OVL_SRC_CON		0x002c
+#define DISP_REG_OVL_SRC_SIZE(n)	(0x0038 + 0x20 * (n))
+#define DISP_REG_OVL_PITCH(n)		(0x0044 + 0x20 * (n))
+#define DISP_REG_OVL_ADDR(n)		(0x0f40 + 0x20 * (n))
 
 #define C4_FB_CACHE_SLOTS 4
 
@@ -93,34 +103,58 @@ struct c4_display {
 	int rdma_irq;
 	u32 rdma_base_ien;
 	unsigned long hw_vsync_count;
+	void __iomem *ovl_base;
+	u32 ovl_layer;
+	bool double_buf;
+	u8 active_buf;
+	u8 pending_buf;
+	bool pending_flip;
+	u8 sync_frames;
+	u32 prev_y1;
+	u32 prev_y2;
+	wait_queue_head_t flip_wq;
+	unsigned long hw_flip_count;
 	struct c4_pwm pwm;
 	spinlock_t pwm_lock;
 	struct led_classdev led;
 	struct platform_device *led_pdev;
 };
 
-static void c4_rdma_vblank_set_locked(struct c4_display *d, bool enable)
+static void c4_rdma_update_ien_locked(struct c4_display *d)
 {
+	u32 mask = 0;
+
 	if (!d->rdma_base || d->rdma_irq <= 0)
 		return;
-	if (enable) {
-		writel(0, d->rdma_base + DISP_REG_RDMA_INT_STATUS);
-		writel(RDMA_FRAME_START_INT,
-		       d->rdma_base + DISP_REG_RDMA_INT_ENABLE);
-	} else {
-		writel(0, d->rdma_base + DISP_REG_RDMA_INT_ENABLE);
-		writel(0, d->rdma_base + DISP_REG_RDMA_INT_STATUS);
-	}
+	if (d->vblank_active)
+		mask |= RDMA_FRAME_START_INT;
+	if (d->pending_flip)
+		mask |= RDMA_FRAME_END_INT;
+	writel(mask, d->rdma_base + DISP_REG_RDMA_INT_ENABLE);
 }
 
 static void c4_rdma_quiesce(struct c4_display *d)
 {
 	unsigned long flags;
 
+	if (d->double_buf && READ_ONCE(d->pending_flip))
+		wait_event_timeout(d->flip_wq, !READ_ONCE(d->pending_flip),
+				   msecs_to_jiffies(40));
 	spin_lock_irqsave(&d->vblank_lock, flags);
 	d->vblank_active = false;
-	c4_rdma_vblank_set_locked(d, false);
+	if (d->pending_flip && d->ovl_base) {
+		u32 phys = d->pending_buf ? (C4_BASE + C4_BUF1_OFFSET) : C4_BASE;
+
+		writel(phys, d->ovl_base + DISP_REG_OVL_ADDR(d->ovl_layer));
+		d->active_buf = d->pending_buf;
+		d->pending_flip = false;
+	}
+	if (d->rdma_base && d->rdma_irq > 0) {
+		writel(0, d->rdma_base + DISP_REG_RDMA_INT_ENABLE);
+		writel(0, d->rdma_base + DISP_REG_RDMA_INT_STATUS);
+	}
 	spin_unlock_irqrestore(&d->vblank_lock, flags);
+	wake_up_all(&d->flip_wq);
 }
 
 #include "c4-light.h"
@@ -184,6 +218,7 @@ static irqreturn_t c4_rdma_irq_handler(int irq, void *data)
 	unsigned long flags;
 	u32 status;
 	bool active = false;
+	bool flipped = false;
 
 	(void)irq;
 	status = readl(d->rdma_base + DISP_REG_RDMA_INT_STATUS);
@@ -191,8 +226,19 @@ static irqreturn_t c4_rdma_irq_handler(int irq, void *data)
 		return IRQ_NONE;
 
 	writel(0, d->rdma_base + DISP_REG_RDMA_INT_STATUS);
+
+	spin_lock_irqsave(&d->vblank_lock, flags);
+	if ((status & RDMA_FRAME_END_INT) && d->pending_flip && d->ovl_base) {
+		u32 phys = d->pending_buf ? (C4_BASE + C4_BUF1_OFFSET) : C4_BASE;
+
+		writel(phys, d->ovl_base + DISP_REG_OVL_ADDR(d->ovl_layer));
+		d->active_buf = d->pending_buf;
+		d->pending_flip = false;
+		d->hw_flip_count++;
+		c4_rdma_update_ien_locked(d);
+		flipped = true;
+	}
 	if (status & RDMA_FRAME_START_INT) {
-		spin_lock_irqsave(&d->vblank_lock, flags);
 		active = d->vblank_active;
 		if (active) {
 			d->hw_vsync_count++;
@@ -200,15 +246,98 @@ static irqreturn_t c4_rdma_irq_handler(int irq, void *data)
 				      ns_to_ktime(d->vsync_ns * 2),
 				      HRTIMER_MODE_REL);
 		}
-		spin_unlock_irqrestore(&d->vblank_lock, flags);
-		if (active) {
-			dev_info_once(d->drm.dev,
-				      "C4 hardware DISP_RDMA0 VSYNC active (irq=%d, %u cHz, %llu ns)\n",
-				      d->rdma_irq, d->fps_chz, d->vsync_ns);
-			drm_crtc_handle_vblank(&d->pipe.crtc);
-		}
+	}
+	spin_unlock_irqrestore(&d->vblank_lock, flags);
+
+	if (flipped) {
+		dev_info_once(d->drm.dev,
+			      "C4 hardware OVL0 VBLANK page-flip active (layer=%u)\n",
+			      d->ovl_layer);
+		wake_up_all(&d->flip_wq);
+	}
+	if (active) {
+		dev_info_once(d->drm.dev,
+			      "C4 hardware DISP_RDMA0 VSYNC active (irq=%d, %u cHz, %llu ns)\n",
+			      d->rdma_irq, d->fps_chz, d->vsync_ns);
+		drm_crtc_handle_vblank(&d->pipe.crtc);
 	}
 	return IRQ_HANDLED;
+}
+
+static bool c4_ovl_try_node(struct device *dev, struct c4_display *d,
+			    const char *path, const char *compat,
+			    phys_addr_t expected_base, u32 max_layers)
+{
+	struct device_node *np;
+	struct resource r;
+	void __iomem *base;
+	u32 en, src_con, i;
+	int matched = -1;
+
+	np = of_find_node_by_path(path);
+	if (!np)
+		return false;
+	if (!of_device_is_compatible(np, compat) ||
+	    of_address_to_resource(np, 0, &r) ||
+	    r.start != expected_base || resource_size(&r) != 0x1000) {
+		of_node_put(np);
+		return false;
+	}
+	of_node_put(np);
+
+	base = devm_ioremap(dev, r.start, resource_size(&r));
+	if (!base)
+		return false;
+
+	en = readl(base + DISP_REG_OVL_EN);
+	src_con = readl(base + DISP_REG_OVL_SRC_CON);
+	dev_info(dev, "%s probe: en=%#x src_con=%#x\n", path, en, src_con);
+	if (!(en & 1))
+		return false;
+
+	for (i = 0; i < max_layers; i++) {
+		u32 addr = readl(base + DISP_REG_OVL_ADDR(i));
+		u32 pitch = readl(base + DISP_REG_OVL_PITCH(i)) & 0xffff;
+		u32 size = readl(base + DISP_REG_OVL_SRC_SIZE(i));
+
+		if (src_con & BIT(i))
+			dev_info(dev, "%s L%u: addr=%#x pitch=%u size=%ux%u\n",
+				 path, i, addr, pitch, size & 0xffff, size >> 16);
+		if ((src_con & BIT(i)) && addr == C4_BASE &&
+		    pitch == d->pitch && size == ((C4_H << 16) | C4_W)) {
+			if (matched >= 0) {
+				dev_warn(dev, "%s multiple primary layers, disabling double-buf\n",
+					 path);
+				return false;
+			}
+			matched = i;
+		}
+	}
+	if (matched < 0)
+		return false;
+
+	d->ovl_base = base;
+	d->ovl_layer = (u32)matched;
+	d->double_buf = true;
+	d->active_buf = 0;
+	d->pending_flip = false;
+	d->sync_frames = 2;
+	dev_info(dev, "C4 hardware double-buffering armed: %s L%u buf0=%#x buf1=%#x\n",
+		 path, d->ovl_layer, C4_BASE, C4_BASE + C4_BUF1_OFFSET);
+	return true;
+}
+
+static void c4_ovl_probe(struct platform_device *pdev, struct c4_display *d)
+{
+	struct device *dev = &pdev->dev;
+
+	if (!d->rdma_base || d->rdma_irq <= 0)
+		return;
+	if (c4_ovl_try_node(dev, d, "/disp_ovl0@1400b000", "mediatek,disp_ovl0",
+			    0x1400b000, 4))
+		return;
+	c4_ovl_try_node(dev, d, "/disp_ovl0_2l@1400c000", "mediatek,disp_ovl0_2l",
+			0x1400c000, 2);
 }
 
 static void c4_rdma_probe(struct platform_device *pdev, struct c4_display *d)
@@ -284,7 +413,9 @@ static int c4_enable_vblank(struct drm_simple_display_pipe *pipe)
 
 	spin_lock_irqsave(&d->vblank_lock, flags);
 	d->vblank_active = true;
-	c4_rdma_vblank_set_locked(d, true);
+	if (d->rdma_base && d->rdma_irq > 0 && !d->pending_flip)
+		writel(0, d->rdma_base + DISP_REG_RDMA_INT_STATUS);
+	c4_rdma_update_ien_locked(d);
 	delay = (d->rdma_base && d->rdma_irq > 0) ? (d->vsync_ns * 2) : d->vsync_ns;
 	hrtimer_start(&d->vblank_timer, ns_to_ktime(delay), HRTIMER_MODE_REL);
 	spin_unlock_irqrestore(&d->vblank_lock, flags);
@@ -298,7 +429,7 @@ static void c4_disable_vblank(struct drm_simple_display_pipe *pipe)
 
 	spin_lock_irqsave(&d->vblank_lock, flags);
 	d->vblank_active = false;
-	c4_rdma_vblank_set_locked(d, false);
+	c4_rdma_update_ien_locked(d);
 	spin_unlock_irqrestore(&d->vblank_lock, flags);
 }
 
@@ -592,6 +723,35 @@ static void c4_fb_destroy(struct drm_framebuffer *fb)
 	drm_gem_fb_destroy(fb);
 }
 
+static void c4_blit_band(struct c4_display *d, void __iomem *dst,
+			 const void *src_base, u32 src_pitch,
+			 u32 y_start, u32 y_end, bool swap_rb)
+{
+	unsigned int x, y;
+
+	if (y_start >= y_end)
+		return;
+	if (may_use_simd()) {
+		scoped_ksimd()
+			c4_neon_blit_rows((u8 __force *)dst, d->pitch,
+					  src_base, src_pitch,
+					  y_start, y_end, swap_rb);
+	} else {
+		for (y = y_start; y < y_end; y++) {
+			const u32 *src = src_base + (size_t)y * src_pitch;
+
+			for (x = 0; x < C4_W; x++) {
+				u32 c = src[x];
+
+				if (swap_rb)
+					c = (c & 0xff00) | ((c & 255) << 16) | ((c >> 16) & 255);
+				d->row[x] = c | 0xff000000;
+			}
+			memcpy_toio(dst + (size_t)y * d->pitch, d->row, C4_ROW);
+		}
+	}
+}
+
 static void c4_update(struct drm_simple_display_pipe *pipe,
 		      struct drm_plane_state *old)
 {
@@ -600,9 +760,11 @@ static void c4_update(struct drm_simple_display_pipe *pipe,
 	struct drm_framebuffer *fb = ps->fb;
 	struct drm_rect rect;
 	struct iosys_map map = {};
+	void __iomem *dst;
 	u32 y_start = 0, y_end = C4_H;
-	bool swap_rb;
-	unsigned int x, y;
+	u8 back_buf = 0;
+	bool swap_rb, use_db;
+	unsigned long flags;
 	int idx, ret;
 
 	if (!fb || !ps->visible || !drm_dev_enter(&d->drm, &idx))
@@ -615,6 +777,30 @@ static void c4_update(struct drm_simple_display_pipe *pipe,
 		if (y_start >= y_end)
 			goto out;
 	}
+
+	use_db = d->double_buf;
+	if (use_db) {
+		/*
+		 * If a previous back-buffer flip has not yet been latched at
+		 * VBLANK, wait so we never overwrite the active scanout buffer.
+		 */
+		if (READ_ONCE(d->pending_flip))
+			wait_event_timeout(d->flip_wq,
+					   !READ_ONCE(d->pending_flip),
+					   msecs_to_jiffies(50));
+		spin_lock_irqsave(&d->vblank_lock, flags);
+		if (d->pending_flip) {
+			back_buf = d->pending_buf;
+			d->sync_frames = 2;
+		} else {
+			back_buf = 1 - d->active_buf;
+		}
+		spin_unlock_irqrestore(&d->vblank_lock, flags);
+		dst = back_buf ? (d->scan + C4_BUF1_OFFSET) : d->scan;
+	} else {
+		dst = d->scan;
+	}
+
 	mutex_lock(&d->fb_cache_lock);
 	ret = c4_fb_vmap_cached_locked(d, fb, &map);
 	if (ret) {
@@ -630,27 +816,31 @@ static void c4_update(struct drm_simple_display_pipe *pipe,
 	swap_rb = fb->format->format == DRM_FORMAT_ABGR8888 ||
 		  fb->format->format == DRM_FORMAT_XBGR8888;
 
-	/* Single non-scaling primary plane, serialized by the atomic helper.
-	 * Copy dirty scanlines only. Padding and the remainder of the mblock stay intact.
-	 */
-	if (may_use_simd()) {
-		scoped_ksimd()
-			c4_neon_blit_rows((u8 __force *)d->scan, d->pitch,
-					  map.vaddr, fb->pitches[0],
-					  y_start, y_end, swap_rb);
-	} else {
-		for (y = y_start; y < y_end; y++) {
-			const u32 *src = map.vaddr + (size_t)y * fb->pitches[0];
+	if (use_db) {
+		if (d->sync_frames > 0) {
+			c4_blit_band(d, dst, map.vaddr, fb->pitches[0],
+				     0, C4_H, swap_rb);
+			d->sync_frames--;
+		} else if (d->prev_y1 >= d->prev_y2 ||
+			   (y_start <= d->prev_y2 && d->prev_y1 <= y_end)) {
+			u32 lo = (d->prev_y1 < d->prev_y2) ?
+				 min(y_start, d->prev_y1) : y_start;
+			u32 hi = (d->prev_y1 < d->prev_y2) ?
+				 max(y_end, d->prev_y2) : y_end;
 
-			for (x = 0; x < C4_W; x++) {
-				u32 c = src[x];
-
-				if (swap_rb)
-					c = (c & 0xff00) | ((c & 255) << 16) | ((c >> 16) & 255);
-				d->row[x] = c | 0xff000000;
-			}
-			memcpy_toio(d->scan + y * d->pitch, d->row, C4_ROW);
+			c4_blit_band(d, dst, map.vaddr, fb->pitches[0],
+				     lo, hi, swap_rb);
+		} else {
+			c4_blit_band(d, dst, map.vaddr, fb->pitches[0],
+				     d->prev_y1, d->prev_y2, swap_rb);
+			c4_blit_band(d, dst, map.vaddr, fb->pitches[0],
+				     y_start, y_end, swap_rb);
 		}
+		d->prev_y1 = y_start;
+		d->prev_y2 = y_end;
+	} else {
+		c4_blit_band(d, dst, map.vaddr, fb->pitches[0],
+			     y_start, y_end, swap_rb);
 	}
 	mutex_unlock(&d->fb_cache_lock);
 	/* LK's CFB draws the Orange State text into a separate OVL plane at
@@ -662,8 +852,20 @@ static void c4_update(struct drm_simple_display_pipe *pipe,
 		dev_info(d->drm.dev, "cleared LK CFB plane at +%#zx (%#zx bytes)\n",
 			 C4_CFB_OFFSET, C4_CFB_SIZE);
 	}
-	/* Complete the write-combined stores before signaling the page flip. */
+	/* Complete all write-combined stores before exposing the buffer to OVL0. */
 	wmb();
+	if (use_db) {
+		spin_lock_irqsave(&d->vblank_lock, flags);
+		d->pending_buf = back_buf;
+		d->pending_flip = true;
+		c4_rdma_update_ien_locked(d);
+		spin_unlock_irqrestore(&d->vblank_lock, flags);
+		/* On wake from blank, wait 1 VBLANK so the new frame is live before lighting PWM. */
+		if (pipe->crtc.state->active && !READ_ONCE(d->pwm.active))
+			wait_event_timeout(d->flip_wq,
+					   !READ_ONCE(d->pending_flip),
+					   msecs_to_jiffies(25));
+	}
 	/* Re-enable only after a valid post-blank frame has been copied. */
 	if (pipe->crtc.state->active)
 		c4_light_event(d, C4_FRAME, 0);
@@ -762,6 +964,7 @@ static int c4_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, d);
 	d->vsync_ns = C4_VSYNC_NS_FALLBACK;
 	spin_lock_init(&d->vblank_lock);
+	init_waitqueue_head(&d->flip_wq);
 	mutex_init(&d->fb_cache_lock);
 	ret = c4_scanout(dev, d);
 	if (ret)
@@ -795,6 +998,7 @@ static int c4_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	c4_rdma_probe(pdev, d);
+	c4_ovl_probe(pdev, d);
 	drm_mode_config_reset(drm);
 	spin_lock_init(&d->pwm_lock);
 	c4_pwm_probe(pdev, d);
@@ -812,6 +1016,8 @@ static void c4_remove(struct platform_device *pdev)
 	struct c4_display *d = platform_get_drvdata(pdev);
 
 	c4_rdma_quiesce(d);
+	if (d->ovl_base)
+		writel(C4_BASE, d->ovl_base + DISP_REG_OVL_ADDR(d->ovl_layer));
 	hrtimer_cancel(&d->vblank_timer);
 	c4_led_remove(d);
 	c4_fb_cache_evict(d, NULL);

@@ -20,4 +20,6 @@ int c4_mt6370_peek_phase(u8 *phase, bool *vbat_high);
  * Never triggers a transfer or extends the cache lifetime.
  */
 int c4_mt6370_peek_settings(u32 *cv_uv, u32 *mivr_uv, u32 *ichg_ua, u32 *ieoc_ua);
+/* Process context only. Returns true while MT6370 OTG 5V VBUS boost is active. */
+bool c4_mt6370_is_otg(void);
 #endif

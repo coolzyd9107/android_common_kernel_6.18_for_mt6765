@@ -662,7 +662,7 @@
 		ssmr-reserved-cma_memory {
 			compatible = "shared-dma-pool";
 			reusable;
-			size = <0x00 0x10000000>;
+			size = <0x00 0x1000000>;
 			alignment = <0x00 0x1000000>;
 			alloc-range = <0x00 0xc0000000 0x00 0x10000000>;
 			phandle = <0x69>;
@@ -3135,8 +3135,8 @@
 				compatible = "mediatek,mt6370-tcpc";
 
 				connector {
-					op-sink-microwatt = <0x2625a0>;
-					sink-pdos = <0x260190c8>;
+					op-sink-microwatt = <0x4c4b40>;
+					sink-pdos = <0x2601912c>;
 					source-pdos = <0x26019032>;
 					try-power-role = "sink";
 					data-role = "dual";
@@ -4350,8 +4350,8 @@
 
 	memory-ssmr-features {
 		compatible = "mediatek,memory-ssmr-features";
-		2d_fr-size = <0x00 0x8000000>;
-		prot-region-based-size = <0x00 0x8000000>;
+		2d_fr-size = <0x00 0x0>;
+		prot-region-based-size = <0x00 0x0>;
 		phandle = <0xdf>;
 	};
 

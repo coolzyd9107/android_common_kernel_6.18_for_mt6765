@@ -6,8 +6,8 @@ struct c4_gesture {
 	enum c4_phase phase;
 	unsigned long deadline;
 };
-#define C4_DOUBLE_MS 260
-#define C4_LONG_MS 550
+#define C4_DOUBLE_MS_DEFAULT 160
+#define C4_LONG_MS_DEFAULT 450
 static unsigned int c4_expire(struct c4_gesture *g, unsigned long now)
 {
 	if (time_before(now, g->deadline))
@@ -24,16 +24,25 @@ static unsigned int c4_expire(struct c4_gesture *g, unsigned long now)
 		return 0;
 	}
 }
-static unsigned int c4_edge(struct c4_gesture *g, bool down, unsigned long now)
+static unsigned int c4_edge_cfg(struct c4_gesture *g, bool down, unsigned long now,
+				unsigned int double_ms, unsigned int long_ms)
 {
 	unsigned int action = c4_expire(g, now);
-	if (down && (g->phase == IDLE || g->phase == WAIT_SECOND)) {
-		g->phase = g->phase == WAIT_SECOND ? SECOND_DOWN : DOWN;
-		g->deadline = now + msecs_to_jiffies(C4_LONG_MS);
+	if (down && g->phase == IDLE) {
+		g->phase = DOWN;
+		g->deadline = now + msecs_to_jiffies(long_ms);
+	} else if (down && g->phase == WAIT_SECOND) {
+		/* Emit Home immediately on the second tap down for snappy response */
+		g->phase = HELD;
+		return KEY_HOMEPAGE;
 	} else if (!down) {
 		if (g->phase == DOWN) {
+			if (!double_ms) {
+				g->phase = IDLE;
+				return KEY_BACK;
+			}
 			g->phase = WAIT_SECOND;
-			g->deadline = now + msecs_to_jiffies(C4_DOUBLE_MS);
+			g->deadline = now + msecs_to_jiffies(double_ms);
 		} else if (g->phase == SECOND_DOWN) {
 			g->phase = IDLE;
 			return KEY_HOMEPAGE;

@@ -24,14 +24,23 @@
 #define C4_UNIT_FGCURRENT_NA		314331LL /* 314.331 uA / LSB @ R_FG=10mOhm */
 #define C4_BATT_DESIGN_UAH		1500000  /* 1500 mAh nominal C4 cell */
 
-/* Stock C4 /charger DT setpoints */
-#define C4_CHG_SDP_LIMIT_UA		500000
-#define C4_CHG_DCP_LIMIT_UA		820000
+/* Safe fast-charge setpoints for C4 1500 mAh cell (5V max per stock OVP/PD bounds) */
+#define C4_CHG_SDP_ICL_UA		500000
+#define C4_CHG_CDP_ICL_UA		1500000
+#define C4_CHG_DCP_ICL_UA		1500000
+#define C4_CHG_PD_MAX_ICL_UA		2000000
+#define C4_CHG_DEFAULT_ICHG_UA		900000
+#define C4_CHG_FAST_ICHG_UA		1500000
+#define C4_CHG_CDP_ICHG_UA		1400000
 #define C4_JEITA_NORMAL_CV_UV		4340000
 #define C4_JEITA_WARM_COOL_CV_UV	4240000
+#define C4_JEITA_EXTREME_CV_UV		4100000
 
 struct monitor {
 	struct delayed_work work;
+	struct notifier_block psy_nb;
+	bool psy_nb_registered;
+	char tcpm_psy_name[48];
 	struct regmap *map;
 	struct device *dev;
 	struct platform_device *gauge;
@@ -39,9 +48,13 @@ struct monitor {
 	struct mutex lock;
 	struct c4_sample s;
 	int smooth_uv;
+	int soc_milli;
+	bool soc_inited;
+	u64 last_soc_ns;
 	int current_ua;
 	bool current_valid;
 	int applied_icl_ua;
+	int applied_ichg_ua;
 	int applied_cv_uv;
 	unsigned int curve[C4_CELLS];
 	unsigned int errors;
@@ -173,7 +186,11 @@ static int c4_read_prop(struct power_supply *psy, enum power_supply_property pro
 		v->intval = C4_BATT_DESIGN_UAH;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
-		v->intval = (C4_BATT_DESIGN_UAH / 100) * s.percent;
+		mutex_lock(&m->lock);
+		v->intval = m->soc_inited ?
+			    (int)div_s64((s64)C4_BATT_DESIGN_UAH * m->soc_milli, 100000LL) :
+			    (C4_BATT_DESIGN_UAH / 100) * s.percent;
+		mutex_unlock(&m->lock);
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW: v->intval = s.uv; break;
 	case POWER_SUPPLY_PROP_VOLTAGE_AVG:
@@ -232,6 +249,9 @@ static int sample(struct monitor *m, struct c4_sample *s)
 	if (ret)
 		return ret;
 	s->plugged = !!(v & BIT(4));
+	/* MT6357 shares VBUS with MT6370 OTG 5V boost: never report OTG as charging. */
+	if (s->plugged && c4_mt6370_is_otg())
+		s->plugged = false;
 	if (!s->present)
 		return 0;
 	/* C4 gauge's pmic_battery_voltage is channel 1 (AP ADC27). */
@@ -285,16 +305,43 @@ out_restore:
 	return 0;
 }
 
-/* Apply stock C4 DCP/CDP 820mA input current limit & JEITA CV safely to mt6370-charger. */
+static struct power_supply *c4_get_tcpm_psy(struct monitor *m)
+{
+	struct power_supply *psy = NULL;
+	char name[48];
+	int i;
+
+	if (m->tcpm_psy_name[0]) {
+		psy = power_supply_get_by_name(m->tcpm_psy_name);
+		if (psy)
+			return psy;
+	}
+	for (i = 0; i < 16; i++) {
+		snprintf(name, sizeof(name), "tcpm-source-psy-mt6370-tcpc.%d.auto", i);
+		psy = power_supply_get_by_name(name);
+		if (psy) {
+			strscpy(m->tcpm_psy_name, name, sizeof(m->tcpm_psy_name));
+			return psy;
+		}
+	}
+	return NULL;
+}
+
+/*
+ * Apply BC1.2 + USB-C Rp/PD fast-charge IAICR/ICHG and JEITA CV safely to mt6370-charger.
+ */
 static void c4_tune_mt6370_charger(struct monitor *m, const struct c4_sample *s)
 {
-	struct power_supply *chg;
+	struct power_supply *chg, *tcpm;
 	union power_supply_propval val = {};
-	int target_icl = C4_CHG_SDP_LIMIT_UA;
+	int target_icl = C4_CHG_SDP_ICL_UA;
+	int target_ichg = C4_CHG_DEFAULT_ICHG_UA;
 	int target_cv = C4_JEITA_NORMAL_CV_UV;
+	bool updated = false;
 
 	if (!s->present || !s->plugged) {
 		m->applied_icl_ua = 0;
+		m->applied_ichg_ua = 0;
 		m->applied_cv_uv = 0;
 		return;
 	}
@@ -304,25 +351,70 @@ static void c4_tune_mt6370_charger(struct monitor *m, const struct c4_sample *s)
 		return;
 
 	if (!power_supply_get_property(chg, POWER_SUPPLY_PROP_USB_TYPE, &val)) {
-		if (val.intval == POWER_SUPPLY_USB_TYPE_DCP ||
-		    val.intval == POWER_SUPPLY_USB_TYPE_CDP)
-			target_icl = C4_CHG_DCP_LIMIT_UA;
+		if (val.intval == POWER_SUPPLY_USB_TYPE_DCP) {
+			target_icl = max(target_icl, C4_CHG_DCP_ICL_UA);
+			target_ichg = max(target_ichg, C4_CHG_FAST_ICHG_UA);
+		} else if (val.intval == POWER_SUPPLY_USB_TYPE_CDP) {
+			target_icl = max(target_icl, C4_CHG_CDP_ICL_UA);
+			target_ichg = max(target_ichg, C4_CHG_CDP_ICHG_UA);
+		}
 	}
 
-	if (s->temp != -1000 && (s->temp < 100 || s->temp > 450))
-		target_cv = C4_JEITA_WARM_COOL_CV_UV;
+	tcpm = c4_get_tcpm_psy(m);
+	if (tcpm) {
+		union power_supply_propval on = {}, cmax = {};
+
+		if (!power_supply_get_property(tcpm, POWER_SUPPLY_PROP_ONLINE, &on) &&
+		    on.intval &&
+		    !power_supply_get_property(tcpm, POWER_SUPPLY_PROP_CURRENT_MAX, &cmax) &&
+		    cmax.intval >= 1000000) {
+			int tcpm_icl = clamp(cmax.intval, C4_CHG_SDP_ICL_UA,
+					     C4_CHG_PD_MAX_ICL_UA);
+			target_icl = max(target_icl, tcpm_icl);
+			target_ichg = max(target_ichg, C4_CHG_FAST_ICHG_UA);
+		}
+		power_supply_put(tcpm);
+	}
+
+	/* JEITA thermal derating for 1500 mAh LiPo safety */
+	if (s->temp != -1000) {
+		if (s->temp < 0 || s->temp > 500) {
+			target_cv = C4_JEITA_EXTREME_CV_UV;
+			target_icl = min(target_icl, C4_CHG_SDP_ICL_UA);
+			target_ichg = min(target_ichg, 500000);
+		} else if (s->temp < 100 || s->temp > 450) {
+			target_cv = C4_JEITA_WARM_COOL_CV_UV;
+			target_icl = min(target_icl, 1000000);
+			target_ichg = min(target_ichg, C4_CHG_DEFAULT_ICHG_UA);
+		}
+	}
 
 	if (m->applied_icl_ua != target_icl) {
 		val.intval = target_icl;
-		if (!power_supply_set_property(chg, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, &val))
+		if (!power_supply_set_property(chg, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, &val)) {
 			m->applied_icl_ua = target_icl;
+			updated = true;
+		}
+	}
+
+	if (m->applied_ichg_ua != target_ichg) {
+		val.intval = target_ichg;
+		if (!power_supply_set_property(chg, POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT, &val)) {
+			m->applied_ichg_ua = target_ichg;
+			updated = true;
+		}
 	}
 
 	if (m->applied_cv_uv != target_cv) {
 		val.intval = target_cv;
-		if (!power_supply_set_property(chg, POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE, &val))
+		if (!power_supply_set_property(chg, POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE, &val)) {
 			m->applied_cv_uv = target_cv;
+			updated = true;
+		}
 	}
+
+	if (updated)
+		c4_mt6370_get_phase(NULL);
 
 	power_supply_put(chg);
 }
@@ -347,9 +439,9 @@ static int refresh(struct monitor *m)
 		s.vbus_uv = c4_vbus_uv(c4_aux_read(m->map, 0));
 	if (!ret)
 		c4_tune_mt6370_charger(m, &s);
-	if (ret)
-		c4_mt6370_get_phase(NULL);
-	else
+	/* Always refresh MT6370 status on each poll/event (never serve 30s stale phase) */
+	c4_mt6370_get_phase(NULL);
+	if (!ret)
 		s.status = c4_charge_state(s.present, s.plugged, s.vbus_uv);
 	ua = ret ? 0 : max(c4_cached_input(&s, 0), 0);
 	view = c4_cached_view(&s, !!ret, !ret, stamp);
@@ -395,11 +487,64 @@ static int refresh(struct monitor *m)
 		return ret;
 	}
 	power = m->s.plugged != s.plugged;
-	if (!s.present || !m->s.present || m->errors >= 3)
-		m->smooth_uv = s.uv;
-	else
-		m->smooth_uv += (s.uv - m->smooth_uv) / 8;
-	s.percent = c4_percent(m->curve, m->smooth_uv);
+	{
+		int ocv_uv = s.uv;
+		int target_milli;
+		s64 dt_ms = 0;
+
+		if (cur_ok) {
+			int r_mohm = c4_rbat_mohm(m->curve, m->smooth_uv ? m->smooth_uv : s.uv);
+			s64 ir_uv = div_s64((s64)cur_ua * r_mohm, 1000LL);
+
+			ir_uv = clamp_t(s64, ir_uv, -350000LL, 350000LL);
+			ocv_uv = clamp_t(int, s.uv - (int)ir_uv, 3000000, 4500000);
+		}
+
+		if (!s.present || !m->s.present || m->errors >= 3 || !m->soc_inited) {
+			m->smooth_uv = ocv_uv;
+			m->soc_milli = c4_percent_milli(m->curve, ocv_uv);
+			m->soc_inited = true;
+			m->last_soc_ns = stamp;
+		} else {
+			int next_milli = m->soc_milli;
+			int max_step, err;
+
+			if (stamp > m->last_soc_ns)
+				dt_ms = div_u64(stamp - m->last_soc_ns, NSEC_PER_MSEC);
+			dt_ms = clamp_t(s64, dt_ms, 0LL, 600000LL);
+			m->last_soc_ns = stamp;
+
+			m->smooth_uv += (ocv_uv - m->smooth_uv) / 4;
+			target_milli = c4_percent_milli(m->curve, m->smooth_uv);
+
+			/* Integrate FGADC coulomb delta: 1500mAh * 3600s = 5.4e12 uA*ms -> 100000 milli-% */
+			if (cur_ok && dt_ms > 0)
+				next_milli += (int)div_s64((s64)cur_ua * dt_ms, 54000000LL);
+
+			/* Gently pull toward IR-compensated OCV without jumping rapidly */
+			err = target_milli - next_milli;
+			max_step = (int)max_t(s64, 15LL, div_s64(dt_ms * 30LL, 1000LL));
+			if (s.status == POWER_SUPPLY_STATUS_FULL) {
+				/* Converge smoothly to 100% when charger terminates */
+				next_milli += clamp(100000 - next_milli, 0, max_step * 4);
+			} else {
+				next_milli += clamp(err, -max_step, max_step);
+			}
+
+			/* Monotonic UX guard: no fake upward jump unplugged, no fake drop charging */
+			if (!s.plugged && next_milli > m->soc_milli)
+				next_milli = m->soc_milli;
+			else if (s.plugged && s.status == POWER_SUPPLY_STATUS_CHARGING &&
+				 (!cur_ok || cur_ua >= 0) && next_milli < m->soc_milli &&
+				 (m->soc_milli - target_milli) < 15000)
+				next_milli = m->soc_milli;
+
+			m->soc_milli = clamp(next_milli, 0, 100000);
+		}
+		s.percent = (m->soc_milli + 500) / 1000;
+		if (s.status == POWER_SUPPLY_STATUS_FULL && s.percent >= 99)
+			s.percent = 100;
+	}
 	now = ktime_get_boottime_ns();
 	changed = config_changed || had_avg != (c4_mean_uv(&m->window) >= 0) ||
 		  !m->charge_valid || view.type != m->charge_type ||
@@ -437,6 +582,25 @@ static int refresh(struct monitor *m)
 			   s.present, s.plugged, s.uv, s.temp, s.status,
 			   c4_phase_name(view), view.charger_health, s.percent);
 	return 0;
+}
+
+static int c4_psy_notify(struct notifier_block *nb, unsigned long evt, void *data)
+{
+	struct monitor *m = container_of(nb, struct monitor, psy_nb);
+	struct power_supply *psy = data;
+
+	if (evt != PSY_EVENT_PROP_CHANGED || !psy || !psy->desc || !psy->desc->name)
+		return NOTIFY_OK;
+	if (psy == m->bat || psy == m->usb)
+		return NOTIFY_OK;
+
+	if (!strcmp(psy->desc->name, "mt6370-charger") ||
+	    !strncmp(psy->desc->name, "tcpm-source-psy-", 16)) {
+		if (!strncmp(psy->desc->name, "tcpm-source-psy-", 16) && !m->tcpm_psy_name[0])
+			strscpy(m->tcpm_psy_name, psy->desc->name, sizeof(m->tcpm_psy_name));
+		mod_delayed_work(system_freezable_wq, &m->work, msecs_to_jiffies(50));
+	}
+	return NOTIFY_OK;
 }
 
 static void c4_measure(struct work_struct *w)
@@ -514,12 +678,19 @@ static int c4_probe(struct platform_device *p)
 	c4_zone_start(m->dev, &m->cell, "mtktsbattery");
 	if (m->cell.tz)
 		dev_notice(m->dev, "C4 cell NTC mC=%d thermal=mtktsbattery\n", m->cell.mc);
-	queue_delayed_work(system_freezable_wq, &m->work, msecs_to_jiffies(5000));
+	m->psy_nb.notifier_call = c4_psy_notify;
+	if (!power_supply_reg_notifier(&m->psy_nb))
+		m->psy_nb_registered = true;
+	queue_delayed_work(system_freezable_wq, &m->work, msecs_to_jiffies(500));
 	return 0;
 }
 static void c4_remove(struct platform_device *p)
 {
 	struct monitor *m = platform_get_drvdata(p);
+	if (m->psy_nb_registered) {
+		power_supply_unreg_notifier(&m->psy_nb);
+		m->psy_nb_registered = false;
+	}
 	cancel_delayed_work_sync(&m->work);
 }
 /* Mark the monitor snapshot stale even when the last cable state was

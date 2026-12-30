@@ -203,6 +203,9 @@ static int dma_channel_program(struct dma_channel *channel,
 	 * Fail such DMA transfers, so that the backup PIO mode
 	 * can carry out the transfer
 	 */
+	if (!len)
+		return false;
+
 	if ((musb->hwvers >= MUSB_HWVERS_1800) && (dma_addr % 4))
 		return false;
 

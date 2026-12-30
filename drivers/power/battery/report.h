@@ -43,6 +43,7 @@ static struct c4_view c4_cached_view(const struct c4_sample *s, unsigned int err
 			break;
 		case 1:
 			status = POWER_SUPPLY_STATUS_CHARGING;
+			charger_health = POWER_SUPPLY_HEALTH_GOOD;
 			/* ACK mt6370_chg_get_charge_type: cell charging rate.
 			 * This is unrelated to USB detection or PD negotiation.
 			 */
@@ -51,6 +52,7 @@ static struct c4_view c4_cached_view(const struct c4_sample *s, unsigned int err
 			break;
 		case 2:
 			status = POWER_SUPPLY_STATUS_FULL;
+			charger_health = POWER_SUPPLY_HEALTH_GOOD;
 			break;
 		default:
 			return unknown;

@@ -7,7 +7,9 @@
 #include <linux/arm-smccc.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/mm.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/soc/mediatek/mtk_sip_svc.h>
 #include <mt_emi_api.h>
@@ -162,6 +164,155 @@ static int __init c4_factory_protect(const struct c4_range *r,
 #include "protect.h"
 #include "consumer.c"
 
+#define MTK_EMIMPU_CLEAR 1
+
+struct c4_prot_span {
+	u64 start;
+	u64 end;
+};
+
+static int __init c4_read_slot_apc0(u32 slot, u32 *out)
+{
+	struct arm_smccc_res res;
+
+	if (slot >= EMI_MPU_REGION_NUM)
+		return -EINVAL;
+	arm_smccc_smc(MTK_SIP_EMIMPU_CONTROL, MTK_EMIMPU_READ,
+		      MTK_EMIMPU_READ_APC, slot, 0, 0, 0, 0, &res);
+	if (res.a0 > 0x80ffffffUL || (res.a0 & 0x7f000000UL))
+		return -EIO;
+	*out = res.a0;
+	return 0;
+}
+
+static void __init c4_reclaim_one_md_region(struct device_node *rm_root,
+					    const char *name,
+					    const struct c4_range radio[2])
+{
+	struct device_node *np;
+	struct resource res;
+	struct c4_prot_span blocked[EMI_MPU_REGION_NUM];
+	unsigned int n_blocked = 0, i;
+	u32 slot;
+	u64 base, end, paddr;
+	unsigned long freed = 0, skipped = 0;
+
+	np = of_get_child_by_name(rm_root, name);
+	if (!np)
+		return;
+	if (of_property_read_bool(np, "no-map") || of_address_to_resource(np, 0, &res)) {
+		of_node_put(np);
+		return;
+	}
+	of_node_put(np);
+
+	base = res.start;
+	end = res.end;
+	if (base < DRAM_OFFSET || end >= 0x100000000ULL || end < base ||
+	    !PAGE_ALIGNED(base) || !PAGE_ALIGNED(end - base + 1) ||
+	    (end - base + 1) > (256ULL * 1024 * 1024))
+		return;
+
+	/* Never touch WiFi or Connsys radio reservations */
+	for (i = 0; i < 2; i++) {
+		u64 r_end = radio[i].base + radio[i].length - 1;
+
+		if (!(end < radio[i].base || base > r_end)) {
+			pr_warn("C4 mem: skipping %s (overlaps radio pool)\n", name);
+			return;
+		}
+	}
+
+	/* Verify every active EMI MPU slot against [base, end] before freeing */
+	for (slot = 0; slot < EMI_MPU_REGION_NUM; slot++) {
+		u32 sa = 0, ea = 0, apc0 = 0;
+		u64 r_start, r_end;
+
+		if (slot == 31)
+			continue;
+		if (c4_bounds(slot, &sa, &ea) || sa > ea) {
+			pr_warn("C4 mem: EMI MPU read failed on slot %u; aborting %s\n", slot, name);
+			return;
+		}
+		if (!sa && !ea)
+			continue;
+		r_start = (u64)DRAM_OFFSET + ((u64)sa << EMI_MPU_ALIGN_BITS);
+		r_end = (u64)DRAM_OFFSET + (((u64)ea + 1ULL) << EMI_MPU_ALIGN_BITS) - 1ULL;
+		if (r_end < base || r_start > end)
+			continue;
+		if (c4_read_slot_apc0(slot, &apc0)) {
+			pr_warn("C4 mem: EMI MPU apc0 read failed on slot %u; aborting %s\n", slot, name);
+			return;
+		}
+		pr_notice("C4 mem: %s [%#llx..%#llx] overlaps EMI slot %u [%#llx..%#llx] apc0=%#x\n",
+			  name, base, end, slot, r_start, r_end, apc0);
+		if ((apc0 & 0x7U) == NO_PROTECTION)
+			continue;
+		/* If unlocked and wholly inside this unused modem mblock, try clearing */
+		if (!(apc0 & BIT(31)) && r_start >= base && r_end <= end &&
+		    slot != C4_CONN_REGION && slot != C4_WIFI_REGION) {
+			struct arm_smccc_res cres;
+
+			arm_smccc_smc(MTK_SIP_EMIMPU_CONTROL, MTK_EMIMPU_CLEAR,
+				      slot, 0, 0, 0, 0, 0, &cres);
+			if (!c4_bounds(slot, &sa, &ea) && !sa && !ea) {
+				pr_notice("C4 mem: cleared unlocked modem EMI slot %u\n", slot);
+				continue;
+			}
+		}
+		/* Locked or non-AP-RW: exclude this span strictly */
+		blocked[n_blocked].start = r_start;
+		blocked[n_blocked].end = r_end;
+		n_blocked++;
+	}
+
+	for (paddr = base; paddr <= end; paddr += PAGE_SIZE) {
+		unsigned long pfn = paddr >> PAGE_SHIFT;
+		bool is_blocked = false;
+		struct page *page;
+
+		for (i = 0; i < n_blocked; i++) {
+			if (paddr <= blocked[i].end && (paddr + PAGE_SIZE - 1) >= blocked[i].start) {
+				is_blocked = true;
+				break;
+			}
+		}
+		if (is_blocked || !pfn_is_map_memory(pfn)) {
+			skipped++;
+			continue;
+		}
+		page = pfn_to_page(pfn);
+		if (!PageReserved(page)) {
+			skipped++;
+			continue;
+		}
+		free_reserved_page(page);
+		freed++;
+	}
+
+	pr_notice("C4 mem: %s reclaimed %lu KiB (%lu MiB), skipped %lu KiB\n",
+		  name, freed * (PAGE_SIZE / 1024), (freed * (PAGE_SIZE / 1024)) / 1024,
+		  skipped * (PAGE_SIZE / 1024));
+}
+
+static void __init c4_reclaim_unused_md_mem(const struct c4_range radio[2])
+{
+	static const char * const md_nodes[] = {
+		"mblock-18-md_mem_usage",
+		"mblock-19-ap_md_nc_smem",
+		"mblock-20-ap_md_c_smem",
+	};
+	struct device_node *rm_root;
+	unsigned int i;
+
+	rm_root = of_find_node_by_path("/reserved-memory");
+	if (!rm_root)
+		return;
+	for (i = 0; i < ARRAY_SIZE(md_nodes); i++)
+		c4_reclaim_one_md_region(rm_root, md_nodes[i], radio);
+	of_node_put(rm_root);
+}
+
 static int c4_status = -ENODEV;
 module_param_named(probe_result, c4_status, int, 0444);
 
@@ -179,9 +330,11 @@ static int __init c4_protection_init(void)
 	c4_status = rc;
 	if (rc)
 		pr_err("C4 radio protection unavailable rc=%d; radio remains off\n", rc);
-	else
+	else {
 		pr_notice("C4 radio protection verified: policy=OEM lock_request=%d,%d firmware_latch=%d,%d\n",
 			  c4_sent[0], c4_sent[1], c4_fw_latch[0], c4_fw_latch[1]);
+		c4_reclaim_unused_md_mem(r);
+	}
 	/* Android first stage loads the entire module list as boot critical.
 	 * A failed probe leaves c4_conn_emi_attest() unavailable to consumers.
 	 */

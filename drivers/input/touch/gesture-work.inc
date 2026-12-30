@@ -13,8 +13,10 @@ static void c4_arm(struct c4_panel *ts)
 	struct c4_gesture *g = &ts->gesture;
 	unsigned long now = jiffies;
 	if (g->phase == DOWN || g->phase == WAIT_SECOND || g->phase == SECOND_DOWN)
-		mod_delayed_work(system_wq, &ts->timer,
+		mod_delayed_work(system_highpri_wq, &ts->timer,
 			time_before(now, g->deadline) ? g->deadline - now : 0);
+	else
+		cancel_delayed_work(&ts->timer);
 }
 static void c4_timer(struct work_struct *work)
 {

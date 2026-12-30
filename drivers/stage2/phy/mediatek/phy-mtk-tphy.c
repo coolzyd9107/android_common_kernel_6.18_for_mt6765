@@ -12,6 +12,7 @@
 #include <linux/iopoll.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -111,11 +112,24 @@
 
 #define U3P_U2PHYDTM1		0x06C
 #define P2C_RG_UART_EN			BIT(16)
-#define P2C_FORCE_IDDIG		BIT(9)
+#define P2C_FORCE_VBUSVALID		BIT(13)
+#define P2C_FORCE_SESSEND		BIT(12)
+#define P2C_FORCE_BVALID		BIT(11)
+#define P2C_FORCE_AVALID		BIT(10)
+#define P2C_FORCE_IDDIG			BIT(9)
+#define P2C_FORCE_IDPULLUP		BIT(8)
+#define P2C_FORCE_OTG_MASK		(P2C_FORCE_VBUSVALID | P2C_FORCE_SESSEND | \
+					 P2C_FORCE_BVALID | P2C_FORCE_AVALID | \
+					 P2C_FORCE_IDPULLUP)
 #define P2C_RG_VBUSVALID		BIT(5)
 #define P2C_RG_SESSEND			BIT(4)
+#define P2C_RG_BVALID			BIT(3)
 #define P2C_RG_AVALID			BIT(2)
 #define P2C_RG_IDDIG			BIT(1)
+#define P2C_RG_IDPULLUP			BIT(0)
+#define P2C_RG_OTG_VAL_MASK		(P2C_RG_VBUSVALID | P2C_RG_SESSEND | \
+					 P2C_RG_BVALID | P2C_RG_AVALID | \
+					 P2C_RG_IDDIG)
 
 #define U3P_U2PHYBC12C		0x080
 #define P2C_RG_CHGDT_EN		BIT(0)
@@ -874,7 +888,8 @@ static void u2_phy_instance_power_on(struct mtk_tphy *tphy,
 	/* OTG Enable */
 	mtk_phy_set_bits(com + U3P_USBPHYACR6, PA6_RG_U2_OTG_VBUSCMP_EN);
 
-	mtk_phy_set_bits(com + U3P_U2PHYDTM1, P2C_RG_VBUSVALID | P2C_RG_AVALID);
+	mtk_phy_set_bits(com + U3P_U2PHYDTM1,
+			 P2C_RG_VBUSVALID | P2C_RG_BVALID | P2C_RG_AVALID);
 
 	mtk_phy_clear_bits(com + U3P_U2PHYDTM1, P2C_RG_SESSEND);
 
@@ -896,7 +911,8 @@ static void u2_phy_instance_power_off(struct mtk_tphy *tphy,
 	/* OTG Disable */
 	mtk_phy_clear_bits(com + U3P_USBPHYACR6, PA6_RG_U2_OTG_VBUSCMP_EN);
 
-	mtk_phy_clear_bits(com + U3P_U2PHYDTM1, P2C_RG_VBUSVALID | P2C_RG_AVALID);
+	mtk_phy_clear_bits(com + U3P_U2PHYDTM1,
+			   P2C_RG_VBUSVALID | P2C_RG_BVALID | P2C_RG_AVALID);
 
 	mtk_phy_set_bits(com + U3P_U2PHYDTM1, P2C_RG_SESSEND);
 
@@ -931,6 +947,37 @@ static void u2_phy_instance_set_mode(struct mtk_tphy *tphy,
 	u32 tmp;
 
 	tmp = readl(u2_banks->com + U3P_U2PHYDTM1);
+	if (tphy->pdata->version == MTK_PHY_V1) {
+		switch (mode) {
+		case PHY_MODE_USB_DEVICE:
+			tmp &= ~P2C_RG_SESSEND;
+			tmp |= P2C_FORCE_OTG_MASK | P2C_FORCE_IDDIG |
+			       P2C_RG_VBUSVALID | P2C_RG_BVALID |
+			       P2C_RG_AVALID | P2C_RG_IDDIG;
+			break;
+		case PHY_MODE_USB_HOST:
+			tmp &= ~P2C_RG_OTG_VAL_MASK;
+			tmp |= P2C_FORCE_OTG_MASK | P2C_FORCE_IDDIG |
+			       P2C_RG_VBUSVALID | P2C_RG_BVALID |
+			       P2C_RG_AVALID;
+			break;
+		case PHY_MODE_INVALID:
+			/* Stock MT6765 host-start session reset pulse (IDDIG=0, SESSEND=1) */
+			tmp &= ~P2C_RG_OTG_VAL_MASK;
+			tmp |= P2C_FORCE_OTG_MASK | P2C_FORCE_IDDIG |
+			       P2C_RG_SESSEND | P2C_RG_IDPULLUP;
+			break;
+		case PHY_MODE_USB_OTG:
+			tmp &= ~(P2C_FORCE_IDDIG | P2C_RG_IDDIG);
+			tmp |= P2C_FORCE_OTG_MASK;
+			break;
+		default:
+			return;
+		}
+		writel(tmp, u2_banks->com + U3P_U2PHYDTM1);
+		return;
+	}
+
 	switch (mode) {
 	case PHY_MODE_USB_DEVICE:
 		tmp |= P2C_FORCE_IDDIG | P2C_RG_IDDIG;
@@ -1450,6 +1497,33 @@ static int mtk_phy_set_mode(struct phy *phy, enum phy_mode mode, int submode)
 	return 0;
 }
 
+void c4_tphy_bc11_switch(bool enable);
+static DEFINE_MUTEX(c4_bc11_lock);
+static struct mtk_phy_instance *c4_u2_bc11_inst;
+
+void c4_tphy_bc11_switch(bool enable)
+{
+	struct mtk_phy_instance *inst;
+	void __iomem *com;
+
+	mutex_lock(&c4_bc11_lock);
+	inst = c4_u2_bc11_inst;
+	if (!inst || !inst->u2_banks.com) {
+		mutex_unlock(&c4_bc11_lock);
+		return;
+	}
+	com = inst->u2_banks.com;
+	if (clk_bulk_prepare_enable(TPHY_CLKS_CNT, inst->clks) == 0) {
+		if (enable)
+			mtk_phy_set_bits(com + U3P_USBPHYACR6, PA6_RG_U2_BC11_SW_EN);
+		else
+			mtk_phy_clear_bits(com + U3P_USBPHYACR6, PA6_RG_U2_BC11_SW_EN);
+		clk_bulk_disable_unprepare(TPHY_CLKS_CNT, inst->clks);
+	}
+	mutex_unlock(&c4_bc11_lock);
+}
+EXPORT_SYMBOL_GPL(c4_tphy_bc11_switch);
+
 static struct phy *mtk_phy_xlate(struct device *dev,
 					const struct of_phandle_args *args)
 {
@@ -1504,6 +1578,11 @@ static struct phy *mtk_phy_xlate(struct device *dev,
 
 	phy_parse_property(tphy, instance);
 	phy_type_set(instance);
+	if (instance->type == PHY_TYPE_USB2 && instance->u2_banks.com) {
+		mutex_lock(&c4_bc11_lock);
+		c4_u2_bc11_inst = instance;
+		mutex_unlock(&c4_bc11_lock);
+	}
 	phy_debugfs_init(instance);
 
 	return instance->phy;

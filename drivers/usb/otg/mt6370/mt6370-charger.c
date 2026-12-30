@@ -7,6 +7,7 @@
 
 #include <linux/bitfield.h>
 #include <linux/bits.h>
+#include <linux/delay.h>
 #include <linux/devm-helpers.h>
 #include <linux/gpio/consumer.h>
 #include <linux/iio/consumer.h>
@@ -22,7 +23,12 @@
 #include <linux/regulator/driver.h>
 #include <linux/workqueue.h>
 
+extern void c4_tphy_bc11_switch(bool enable);
+
+#define MT6370_REG_TM_PAS_CODE1		0x107
 #define MT6370_REG_CHG_CTRL1		0x111
+#define MT6370_REG_HIDDEN_OTG_GATE	0x133
+#define MT6370_REG_HIDDEN_OTG_WA	0x135
 #define MT6370_REG_CHG_CTRL2		0x112
 #define MT6370_REG_CHG_CTRL3		0x113
 #define MT6370_REG_CHG_CTRL4		0x114
@@ -95,11 +101,13 @@ struct mt6370_priv {
 	struct regulator_dev *rdev;
 	struct workqueue_struct *wq;
 	struct work_struct bc12_work;
+	struct delayed_work bc12_timeout_dwork;
 	struct delayed_work mivr_dwork;
 	unsigned int irq_nums[MT6370_IRQ_MAX];
 	int attach;
 	int psy_usb_type;
 	bool pwr_rdy;
+	bool bc12_phy_held;
 };
 
 enum mt6370_usb_status {
@@ -251,6 +259,56 @@ static int mt6370_chg_otg_of_parse_cb(struct device_node *of,
 				  MT6370_OTG_PIN_EN_MASK);
 }
 
+static void mt6370_chg_bc12_release_locked(struct mt6370_priv *priv)
+{
+	mt6370_chg_field_set(priv, F_USBCHGEN, 0);
+	if (priv->bc12_phy_held) {
+		c4_tphy_bc11_switch(false);
+		priv->bc12_phy_held = false;
+	}
+}
+
+static void mt6370_chg_bc12_timeout_func(struct work_struct *work)
+{
+	struct mt6370_priv *priv = container_of(work, struct mt6370_priv,
+						bc12_timeout_dwork.work);
+	unsigned int usb_stat = 0;
+	bool rpt = false;
+
+	mutex_lock(&priv->attach_lock);
+	if (priv->attach == MT6370_ATTACH_STAT_ATTACH_WAIT_FOR_BC12 ||
+	    priv->bc12_phy_held) {
+		if (priv->attach == MT6370_ATTACH_STAT_ATTACH_WAIT_FOR_BC12) {
+			if (!mt6370_chg_field_get(priv, F_USB_STAT, &usb_stat)) {
+				switch (usb_stat) {
+				case MT6370_USB_STAT_SDP:
+				case MT6370_USB_STAT_SDP_NSTD:
+					priv->psy_usb_type = POWER_SUPPLY_USB_TYPE_SDP;
+					break;
+				case MT6370_USB_STAT_DCP:
+					priv->psy_usb_type = POWER_SUPPLY_USB_TYPE_DCP;
+					break;
+				case MT6370_USB_STAT_CDP:
+					priv->psy_usb_type = POWER_SUPPLY_USB_TYPE_CDP;
+					break;
+				default:
+					priv->psy_usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+					break;
+				}
+			}
+			priv->attach = MT6370_ATTACH_STAT_ATTACH_BC12_DONE;
+			rpt = true;
+		}
+		mt6370_chg_bc12_release_locked(priv);
+		dev_info(priv->dev, "BC1.2 timeout released PHY (usb_stat=%u type=%d)\n",
+			 usb_stat, priv->psy_usb_type);
+	}
+	mutex_unlock(&priv->attach_lock);
+
+	if (rpt && priv->psy)
+		power_supply_changed(priv->psy);
+}
+
 static void mt6370_chg_bc12_work_func(struct work_struct *work)
 {
 	struct mt6370_priv *priv = container_of(work, struct mt6370_priv,
@@ -264,16 +322,34 @@ static void mt6370_chg_bc12_work_func(struct work_struct *work)
 
 	switch (attach) {
 	case MT6370_ATTACH_STAT_DETACH:
+		cancel_delayed_work(&priv->bc12_timeout_dwork);
+		mt6370_chg_bc12_release_locked(priv);
 		usb_stat = 0;
 		break;
 	case MT6370_ATTACH_STAT_ATTACH_WAIT_FOR_BC12:
-		ret = mt6370_chg_field_set(priv, F_USBCHGEN, attach);
-		if (ret)
+		/* Isolate MT6765 USB PHY D+/D- so MT6370 BC1.2 sees clean lines */
+		if (!priv->bc12_phy_held) {
+			c4_tphy_bc11_switch(true);
+			priv->bc12_phy_held = true;
+			usleep_range(20000, 25000);
+		}
+		mt6370_chg_field_set(priv, F_USBCHGEN, 0);
+		usleep_range(1000, 2000);
+		ret = mt6370_chg_field_set(priv, F_USBCHGEN, 1);
+		if (ret) {
 			dev_err(priv->dev, "Failed to enable USB CHG EN\n");
+			mt6370_chg_bc12_release_locked(priv);
+		} else {
+			mod_delayed_work(priv->wq, &priv->bc12_timeout_dwork,
+					 msecs_to_jiffies(1500));
+		}
+		/* Notify immediately on attach so charging UI updates without waiting */
+		rpt_psy = true;
 		goto bc12_work_func_out;
 	case MT6370_ATTACH_STAT_ATTACH_BC12_DONE:
+		cancel_delayed_work(&priv->bc12_timeout_dwork);
 		ret = mt6370_chg_field_get(priv, F_USB_STAT, &usb_stat);
-		mt6370_chg_field_set(priv, F_USBCHGEN, 0);
+		mt6370_chg_bc12_release_locked(priv);
 		if (ret) {
 			dev_err(priv->dev, "Failed to get USB status\n");
 			goto bc12_work_func_out;
@@ -303,6 +379,8 @@ static void mt6370_chg_bc12_work_func(struct work_struct *work)
 		priv->psy_usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 		break;
 	}
+	dev_info(priv->dev, "BC1.2 complete: usb_stat=%u psy_usb_type=%d\n",
+		 usb_stat, priv->psy_usb_type);
 
 bc12_work_func_out:
 	mutex_unlock(&priv->attach_lock);
@@ -391,21 +469,39 @@ mivr_handler_out:
 	pm_relax(priv->dev);
 }
 
+static bool mt6370_chg_is_otg(struct mt6370_priv *priv)
+{
+	unsigned int ctrl1 = 0, boost = 0;
+
+	if (!regmap_read(priv->regmap, MT6370_REG_CHG_CTRL1, &ctrl1) &&
+	    (ctrl1 & MT6370_OPA_MODE_MASK))
+		return true;
+	if (!mt6370_chg_field_get(priv, F_BOOST_STAT, &boost) && boost)
+		return true;
+	return false;
+}
+
 static void mt6370_chg_pwr_rdy_check(struct mt6370_priv *priv)
 {
 	int ret;
-	unsigned int opposite_pwr_rdy, otg_en;
+	unsigned int opposite_pwr_rdy;
 	union power_supply_propval val;
 
-	/* Check in OTG mode or not */
-	ret = mt6370_chg_field_get(priv, F_BOOST_STAT, &otg_en);
-	if (ret) {
-		dev_err(priv->dev, "Failed to get OTG state\n");
+	/* Check in OTG mode or not (both OPA_MODE and BOOST_STAT) */
+	if (mt6370_chg_is_otg(priv)) {
+		bool was_attached = false;
+
+		mutex_lock(&priv->attach_lock);
+		if (priv->attach) {
+			priv->attach = MT6370_ATTACH_STAT_DETACH;
+			priv->psy_usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+			was_attached = true;
+		}
+		mutex_unlock(&priv->attach_lock);
+		if (was_attached)
+			power_supply_changed(priv->psy);
 		return;
 	}
-
-	if (otg_en)
-		return;
 
 	ret = mt6370_chg_field_get(priv, F_UVP_D_STAT, &opposite_pwr_rdy);
 	if (ret) {
@@ -426,6 +522,11 @@ static void mt6370_chg_pwr_rdy_check(struct mt6370_priv *priv)
 static int mt6370_chg_get_online(struct mt6370_priv *priv,
 				 union power_supply_propval *val)
 {
+	if (mt6370_chg_is_otg(priv)) {
+		val->intval = 0;
+		return 0;
+	}
+
 	mutex_lock(&priv->attach_lock);
 	val->intval = !!priv->attach;
 	mutex_unlock(&priv->attach_lock);
@@ -639,10 +740,84 @@ static const struct power_supply_desc mt6370_chg_psy_desc = {
 		     BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN),
 };
 
+static void mt6370_chg_hidden_mode(struct mt6370_priv *priv, bool en)
+{
+	static const u8 pass_code[4] = { 0x96, 0x69, 0xc3, 0x3c };
+
+	if (en)
+		regmap_bulk_write(priv->regmap, MT6370_REG_TM_PAS_CODE1,
+				  pass_code, sizeof(pass_code));
+	else
+		regmap_write(priv->regmap, MT6370_REG_TM_PAS_CODE1, 0x00);
+}
+
+static int mt6370_chg_otg_enable(struct regulator_dev *rdev)
+{
+	struct mt6370_priv *priv = rdev_get_drvdata(rdev);
+	unsigned int ctrl1 = 0;
+	bool was_attached = false;
+	int ret;
+
+	mutex_lock(&priv->attach_lock);
+	cancel_delayed_work(&priv->bc12_timeout_dwork);
+	mt6370_chg_bc12_release_locked(priv);
+	if (priv->attach) {
+		priv->attach = MT6370_ATTACH_STAT_DETACH;
+		priv->psy_usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+		was_attached = true;
+	}
+	mutex_unlock(&priv->attach_lock);
+	if (was_attached && priv->psy)
+		power_supply_changed(priv->psy);
+
+	/* Stock MT6370 OTG low-side MOS gate drive & boost stability sequence */
+	mt6370_chg_hidden_mode(priv, true);
+	regmap_write(priv->regmap, MT6370_REG_HIDDEN_OTG_GATE, 0x7c);
+
+	ret = regulator_enable_regmap(rdev);
+	if (ret) {
+		regmap_write(priv->regmap, MT6370_REG_HIDDEN_OTG_GATE, 0x73);
+		mt6370_chg_hidden_mode(priv, false);
+		return ret;
+	}
+
+	msleep(20);
+	ret = regmap_read(priv->regmap, MT6370_REG_CHG_CTRL1, &ctrl1);
+	if (ret || !(ctrl1 & MT6370_OPA_MODE_MASK)) {
+		dev_err(priv->dev, "MT6370 OTG boost failed to latch (ctrl1=0x%02x)\n", ctrl1);
+		regulator_disable_regmap(rdev);
+		regmap_write(priv->regmap, MT6370_REG_HIDDEN_OTG_GATE, 0x73);
+		mt6370_chg_hidden_mode(priv, false);
+		return ret ? ret : -EIO;
+	}
+
+	regmap_write(priv->regmap, MT6370_REG_HIDDEN_OTG_WA, 0x00);
+	mt6370_chg_hidden_mode(priv, false);
+	dev_info(priv->dev, "MT6370 OTG 5V VBUS boost enabled\n");
+	return 0;
+}
+
+static int mt6370_chg_otg_disable(struct regulator_dev *rdev)
+{
+	struct mt6370_priv *priv = rdev_get_drvdata(rdev);
+	int ret;
+
+	mt6370_chg_hidden_mode(priv, true);
+	regmap_write(priv->regmap, MT6370_REG_HIDDEN_OTG_GATE, 0x73);
+	ret = regulator_disable_regmap(rdev);
+	msleep(20);
+	regmap_write(priv->regmap, MT6370_REG_HIDDEN_OTG_WA, 0x0f);
+	mt6370_chg_hidden_mode(priv, false);
+	dev_info(priv->dev, "MT6370 OTG 5V VBUS boost disabled\n");
+	if (priv->psy)
+		mt6370_chg_pwr_rdy_check(priv);
+	return ret;
+}
+
 static const struct regulator_ops mt6370_chg_otg_ops = {
 	.list_voltage = regulator_list_voltage_linear,
-	.enable = regulator_enable_regmap,
-	.disable = regulator_disable_regmap,
+	.enable = mt6370_chg_otg_enable,
+	.disable = mt6370_chg_otg_disable,
 	.is_enabled = regulator_is_enabled_regmap,
 	.set_voltage_sel = regulator_set_voltage_sel_regmap,
 	.get_voltage_sel = regulator_get_voltage_sel_regmap,
@@ -721,7 +896,13 @@ static int mt6370_chg_init_setting(struct mt6370_priv *priv)
 		}
 	}
 
-	/* Change input current limit selection to using IAICR results */
+	/* Ensure AICR loop & charger buck are enabled and controlled by IAICR */
+	ret = mt6370_chg_field_set(priv, F_AICR_EN, 1);
+	if (ret) {
+		dev_err(priv->dev, "Failed to enable AICR\n");
+		return ret;
+	}
+
 	ret = mt6370_chg_field_set(priv, F_IINLMTSEL, 2);
 	if (ret) {
 		dev_err(priv->dev, "Failed to set IINLMTSEL\n");
@@ -775,20 +956,16 @@ static void mt6370_chg_destroy_wq(void *data)
 static irqreturn_t mt6370_attach_i_handler(int irq, void *data)
 {
 	struct mt6370_priv *priv = data;
-	unsigned int otg_en;
-	int ret;
 
-	/* Check in OTG mode or not */
-	ret = mt6370_chg_field_get(priv, F_BOOST_STAT, &otg_en);
-	if (ret) {
-		dev_err(priv->dev, "Failed to get OTG state\n");
-		return IRQ_NONE;
-	}
-
-	if (otg_en)
+	/* Ignore BC1.2 attach events while OTG 5V boost is active */
+	if (mt6370_chg_is_otg(priv))
 		return IRQ_HANDLED;
 
 	mutex_lock(&priv->attach_lock);
+	if (priv->attach != MT6370_ATTACH_STAT_ATTACH_WAIT_FOR_BC12) {
+		mutex_unlock(&priv->attach_lock);
+		return IRQ_HANDLED;
+	}
 	priv->attach = MT6370_ATTACH_STAT_ATTACH_BC12_DONE;
 	mutex_unlock(&priv->attach_lock);
 
@@ -909,6 +1086,11 @@ static int mt6370_chg_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to init bc12 work\n");
 
+	ret = devm_delayed_work_autocancel(dev, &priv->bc12_timeout_dwork,
+					   mt6370_chg_bc12_timeout_func);
+	if (ret)
+		return dev_err_probe(dev, ret, "Failed to init bc12 timeout work\n");
+
 	ret = devm_delayed_work_autocancel(dev, &priv->mivr_dwork, mt6370_chg_mivr_dwork_func);
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to init mivr delayed work\n");
@@ -923,10 +1105,12 @@ static int mt6370_chg_probe(struct platform_device *pdev)
 		return ret;
 
 	{
-		unsigned int otg_en = 0, uvp_d = 1, chgdet = 0;
+		unsigned int otg_en = 0, uvp_d = 1, chgdet = 0, usb_stat = 0;
 		if (!mt6370_chg_field_get(priv, F_BOOST_STAT, &otg_en) && !otg_en &&
 		    !mt6370_chg_field_get(priv, F_UVP_D_STAT, &uvp_d) && !uvp_d &&
-		    !mt6370_chg_field_get(priv, F_CHGDET, &chgdet) && chgdet) {
+		    !mt6370_chg_field_get(priv, F_CHGDET, &chgdet) && chgdet &&
+		    !mt6370_chg_field_get(priv, F_USB_STAT, &usb_stat) &&
+		    usb_stat >= MT6370_USB_STAT_SDP && usb_stat <= MT6370_USB_STAT_CDP) {
 			mutex_lock(&priv->attach_lock);
 			priv->attach = MT6370_ATTACH_STAT_ATTACH_BC12_DONE;
 			mutex_unlock(&priv->attach_lock);
