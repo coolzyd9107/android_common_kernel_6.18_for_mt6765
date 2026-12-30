@@ -1,0 +1,91 @@
+================================================================================
+THIRD-PARTY NOTICES AND COMPONENT LICENSE SUMMARY
+================================================================================
+
+This repository (`android_common_kernel_6.18_for_mt6765`) hosts Android 17 GKI
+6.18 (`android17-6`) out-of-tree kernel modules, Device Tree sources, build
+automation, and verified read-only vendor overlay tooling for MediaTek MT6765 /
+MT6762 devices (including KeenPlus C4).
+
+Unless otherwise stated in an individual file's `SPDX-License-Identifier` or
+header notice, kernel source code and Device Tree files are licensed under the
+GNU General Public License, version 2 (`GPL-2.0-only`). See `LICENSE`,
+`COPYING`, and the `LICENSES/` directory for full license texts.
+
+--------------------------------------------------------------------------------
+1. Linux Kernel & Android Common Kernel (ACK 6.18)
+--------------------------------------------------------------------------------
+- Components: Out-of-tree kernel driver adaptations, Device Tree sources, and
+  references to unmodified upstream ACK 6.18 sources (`zsmalloc`, `zram`,
+  `spi-mt65xx`, `pwm-mediatek`, `lib/zstd`, `lib/xxhash`) compiled at build
+  time against official Google GKI prebuilt kernel artifacts.
+- License: GPL-2.0-only (with `Linux-syscall-note` where applicable)
+- License texts: `LICENSE`, `COPYING`, `LICENSES/preferred/GPL-2.0`,
+  `LICENSES/exceptions/Linux-syscall-note`,
+  `LICENSES/exceptions/GCC-exception-2.0`
+
+--------------------------------------------------------------------------------
+2. MediaTek MT6765 / MT6762 Kernel Drivers
+--------------------------------------------------------------------------------
+- Components: Platform clock/pinctrl/PMIC/regulator/battery/thermal/audio/
+  video/display/input/sensor/connectivity (`wmt_drv`, `wlan_drv_gen4m`,
+  `bt_drv_connac1x`, `fmradio_drv_mt6631`, `gps_drv`, `connadp`) drivers
+  ported to Linux 6.18 GKI KMI 6.
+- Copyright: MediaTek Inc. and contributors
+- Licenses: `GPL-2.0-only`, `GPL-2.0 OR BSD-3-Clause`, `GPL-2.0 OR MIT`
+  (as declared per source file via `SPDX-License-Identifier` and
+  `MODULE_LICENSE()`).
+- License texts: `LICENSES/preferred/GPL-2.0`,
+  `LICENSES/preferred/BSD-3-Clause`, `LICENSES/preferred/MIT`
+
+--------------------------------------------------------------------------------
+3. Imagination Technologies PowerVR Rogue GPU Kernel Driver (`pvrsrvkm`)
+--------------------------------------------------------------------------------
+- Components: `drivers/gpu/pvrsrvkm/` (PowerVR GE8320 kernel-mode driver ported
+  to Linux 6.18 GKI KMI 6).
+- Copyright: Imagination Technologies Ltd. and contributors
+- License: Dual `MIT OR GPL-2.0-only`
+- License texts: `LICENSES/preferred/MIT`, `LICENSES/preferred/GPL-2.0`
+
+--------------------------------------------------------------------------------
+4. Android Open Source Project (AOSP) Boot, AVB & Init Components
+--------------------------------------------------------------------------------
+- Components:
+  * `tools/aosp/mkbootimg.py`, `tools/aosp/unpack_bootimg.py` — Apache-2.0
+    (Copyright The Android Open Source Project)
+  * `tools/aosp/avbtool.py` — MIT
+    (Copyright 2016, The Android Open Source Project)
+  * `prebuilt/testkey_rsa2048.pem` — AOSP AVB development/test key (Apache-2.0)
+  * `vendor_overlay/` (`c4gfx.h`, `c4parts.h`, `prepare.py`) and first-stage
+    `init` modifications inside `prebuilt/vendor_ramdisk_skeleton.cpio.zst` —
+    Apache-2.0 (based on AOSP `system/core/init`)
+- License texts: `LICENSES/dual/Apache-2.0`, `LICENSES/preferred/MIT`
+
+--------------------------------------------------------------------------------
+5. ARM64 Zstd GKI Boot Wrapper (`boot_stub/`)
+--------------------------------------------------------------------------------
+- Components: `boot_stub/` freestanding ARM64 Zstd decompressor wrapper
+  enabling standard 2 MiB-aligned GKI `Image` payloads to boot from MediaTek
+  LK's 0x40080000 load address and 32 MiB `boot` partition.
+- Licenses: `0BSD` and `BSD-2-Clause` (per file `SPDX-License-Identifier`);
+  upstream Zstd/xxHash sources are linked from ACK `common/lib/` at build time.
+- License texts: `LICENSES/deprecated/0BSD`, `LICENSES/preferred/BSD-2-Clause`
+
+--------------------------------------------------------------------------------
+6. Build Automation, CI Workflows & Packaging Tooling
+--------------------------------------------------------------------------------
+- Components: `.github/workflows/build-kernel.yml`, `build.sh`, `tools/`
+  (`get_gki.py`, `fetch_aosp.sh`, `prep_kdir.sh`, `pack_images.py`,
+  `protected.py`, `wrap_prebuilt_gki.py`, `check-kmi.mjs`).
+- License: `Apache-2.0` (unless otherwise marked by per-file SPDX header)
+- License text: `LICENSES/dual/Apache-2.0`
+
+--------------------------------------------------------------------------------
+7. Prebuilt Google GKI Artifacts (Fetched Dynamically at Build Time)
+--------------------------------------------------------------------------------
+- Official unmodified Google GKI 6.18 prebuilt binaries (`Image`,
+  `vmlinux.symvers`, `abi_symbollist.raw`, `kernel-headers.tar.gz`) are fetched
+  directly from Google's public Android CI (`ci.android.com`) during local or
+  GitHub Actions builds and are not stored in this repository's source tree.
+- Upstream source correspondence: AOSP `kernel/common` at the exact commit
+  pinned in `device.env` (`KERNEL_COMMIT`), licensed under `GPL-2.0-only`.
