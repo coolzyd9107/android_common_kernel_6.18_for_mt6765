@@ -171,18 +171,39 @@ struct c4_prot_span {
 	u64 end;
 };
 
-static int __init c4_read_slot_apc0(u32 slot, u32 *out)
+static int __init c4_read_slot_apc(u32 slot, u32 group, u32 *out)
 {
 	struct arm_smccc_res res;
 
-	if (slot >= EMI_MPU_REGION_NUM)
+	if (slot >= EMI_MPU_REGION_NUM || group >= EMI_MPU_DGROUP_NUM)
 		return -EINVAL;
 	arm_smccc_smc(MTK_SIP_EMIMPU_CONTROL, MTK_EMIMPU_READ,
-		      MTK_EMIMPU_READ_APC, slot, 0, 0, 0, 0, &res);
+		      MTK_EMIMPU_READ_APC, slot, group, 0, 0, 0, &res);
 	if (res.a0 > 0x80ffffffUL || (res.a0 & 0x7f000000UL))
 		return -EIO;
 	*out = res.a0;
 	return 0;
+}
+
+/*
+ * General Linux RAM (EMI background slot 31) permits AP CPU (D0), MM/Display
+ * (D4), MFG/GPU (D6=NSEC_RW), PERI/eMMC/SD/USB/Audio (D8), and GCE/CMDQ (D9).
+ * Never hand pages to the buddy allocator while any overlapping EMI MPU slot
+ * restricts any of those DMA masters, or GPU/eMMC DMA will hang the SoC.
+ */
+static bool __init c4_apc_allows_normal_ram(u32 apc0, u32 apc1)
+{
+	u32 d0 = (apc0 >> 0) & 0x7U;
+	u32 d4 = (apc0 >> 12) & 0x7U;
+	u32 d6 = (apc0 >> 18) & 0x7U;
+	u32 d8 = (apc1 >> 0) & 0x7U;
+	u32 d9 = (apc1 >> 3) & 0x7U;
+
+	return d0 == NO_PROTECTION &&
+	       d4 == NO_PROTECTION &&
+	       (d6 == NO_PROTECTION || d6 == SEC_R_NSEC_RW) &&
+	       d8 == NO_PROTECTION &&
+	       d9 == NO_PROTECTION;
 }
 
 static void __init c4_reclaim_one_md_region(struct device_node *rm_root,
@@ -225,7 +246,7 @@ static void __init c4_reclaim_one_md_region(struct device_node *rm_root,
 
 	/* Verify every active EMI MPU slot against [base, end] before freeing */
 	for (slot = 0; slot < EMI_MPU_REGION_NUM; slot++) {
-		u32 sa = 0, ea = 0, apc0 = 0;
+		u32 sa = 0, ea = 0, apc0 = 0, apc1 = 0;
 		u64 r_start, r_end;
 
 		if (slot == 31)
@@ -240,13 +261,13 @@ static void __init c4_reclaim_one_md_region(struct device_node *rm_root,
 		r_end = (u64)DRAM_OFFSET + (((u64)ea + 1ULL) << EMI_MPU_ALIGN_BITS) - 1ULL;
 		if (r_end < base || r_start > end)
 			continue;
-		if (c4_read_slot_apc0(slot, &apc0)) {
-			pr_warn("C4 mem: EMI MPU apc0 read failed on slot %u; aborting %s\n", slot, name);
+		if (c4_read_slot_apc(slot, 0, &apc0) || c4_read_slot_apc(slot, 1, &apc1)) {
+			pr_warn("C4 mem: EMI MPU apc read failed on slot %u; aborting %s\n", slot, name);
 			return;
 		}
-		pr_notice("C4 mem: %s [%#llx..%#llx] overlaps EMI slot %u [%#llx..%#llx] apc0=%#x\n",
-			  name, base, end, slot, r_start, r_end, apc0);
-		if ((apc0 & 0x7U) == NO_PROTECTION)
+		pr_notice("C4 mem: %s [%#llx..%#llx] overlaps EMI slot %u [%#llx..%#llx] apc=%#x,%#x\n",
+			  name, base, end, slot, r_start, r_end, apc0, apc1);
+		if (c4_apc_allows_normal_ram(apc0, apc1))
 			continue;
 		/* If unlocked and wholly inside this unused modem mblock, try clearing */
 		if (!(apc0 & BIT(31)) && r_start >= base && r_end <= end &&
@@ -260,7 +281,7 @@ static void __init c4_reclaim_one_md_region(struct device_node *rm_root,
 				continue;
 			}
 		}
-		/* Locked or non-AP-RW: exclude this span strictly */
+		/* Locked or restricts any normal-RAM DMA master: exclude span strictly */
 		blocked[n_blocked].start = r_start;
 		blocked[n_blocked].end = r_end;
 		n_blocked++;
