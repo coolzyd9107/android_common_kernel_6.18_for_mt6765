@@ -1358,7 +1358,7 @@ int connsys_dedicated_log_get_log_mode(void)
 int connsys_dedicated_log_set_ap_state(int state)
 {
 	if (!gDev.virAddrEmiLogBase) {
-		pr_notice("%s gDev.virAddrEmiLogBase is NULL\n", __func__);
+		pr_debug("%s gDev.virAddrEmiLogBase is NULL\n", __func__);
 		return -1;
 	}
 

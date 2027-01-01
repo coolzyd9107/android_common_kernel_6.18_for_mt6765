@@ -108,7 +108,8 @@ struct c4_display {
 	bool double_buf;
 	u8 active_buf;
 	u8 pending_buf;
-	bool pending_flip;
+	/* 0=idle, 1=wait RDMA_FRAME_END to program OVL_ADDR, 2=wait RDMA_FRAME_START to confirm latch */
+	u8 flip_state;
 	u8 sync_frames;
 	u32 prev_y1;
 	u32 prev_y2;
@@ -120,15 +121,21 @@ struct c4_display {
 	struct platform_device *led_pdev;
 };
 
+enum {
+	C4_FLIP_IDLE = 0,
+	C4_FLIP_WAIT_END = 1,
+	C4_FLIP_WAIT_START = 2,
+};
+
 static void c4_rdma_update_ien_locked(struct c4_display *d)
 {
 	u32 mask = 0;
 
 	if (!d->rdma_base || d->rdma_irq <= 0)
 		return;
-	if (d->vblank_active)
+	if (d->vblank_active || d->flip_state == C4_FLIP_WAIT_START)
 		mask |= RDMA_FRAME_START_INT;
-	if (d->pending_flip)
+	if (d->flip_state == C4_FLIP_WAIT_END)
 		mask |= RDMA_FRAME_END_INT;
 	writel(mask, d->rdma_base + DISP_REG_RDMA_INT_ENABLE);
 }
@@ -137,17 +144,18 @@ static void c4_rdma_quiesce(struct c4_display *d)
 {
 	unsigned long flags;
 
-	if (d->double_buf && READ_ONCE(d->pending_flip))
-		wait_event_timeout(d->flip_wq, !READ_ONCE(d->pending_flip),
+	if (d->double_buf && READ_ONCE(d->flip_state) != C4_FLIP_IDLE)
+		wait_event_timeout(d->flip_wq,
+				   READ_ONCE(d->flip_state) == C4_FLIP_IDLE,
 				   msecs_to_jiffies(40));
 	spin_lock_irqsave(&d->vblank_lock, flags);
 	d->vblank_active = false;
-	if (d->pending_flip && d->ovl_base) {
+	if (d->flip_state != C4_FLIP_IDLE && d->ovl_base) {
 		u32 phys = d->pending_buf ? (C4_BASE + C4_BUF1_OFFSET) : C4_BASE;
 
 		writel(phys, d->ovl_base + DISP_REG_OVL_ADDR(d->ovl_layer));
 		d->active_buf = d->pending_buf;
-		d->pending_flip = false;
+		d->flip_state = C4_FLIP_IDLE;
 	}
 	if (d->rdma_base && d->rdma_irq > 0) {
 		writel(0, d->rdma_base + DISP_REG_RDMA_INT_ENABLE);
@@ -219,26 +227,26 @@ static irqreturn_t c4_rdma_irq_handler(int irq, void *data)
 	u32 status;
 	bool active = false;
 	bool flipped = false;
+	bool update_ien = false;
 
 	(void)irq;
 	status = readl(d->rdma_base + DISP_REG_RDMA_INT_STATUS);
 	if (!status)
 		return IRQ_NONE;
 
-	writel(0, d->rdma_base + DISP_REG_RDMA_INT_STATUS);
+	/* MTK DISP_RDMA INT_STATUS is W0C: clear only bits observed in status. */
+	writel(~status, d->rdma_base + DISP_REG_RDMA_INT_STATUS);
 
 	spin_lock_irqsave(&d->vblank_lock, flags);
-	if ((status & RDMA_FRAME_END_INT) && d->pending_flip && d->ovl_base) {
-		u32 phys = d->pending_buf ? (C4_BASE + C4_BUF1_OFFSET) : C4_BASE;
-
-		writel(phys, d->ovl_base + DISP_REG_OVL_ADDR(d->ovl_layer));
-		d->active_buf = d->pending_buf;
-		d->pending_flip = false;
-		d->hw_flip_count++;
-		c4_rdma_update_ien_locked(d);
-		flipped = true;
-	}
+	/* Handle SOF first so an already-programmed OVL_ADDR completes cleanly. */
 	if (status & RDMA_FRAME_START_INT) {
+		if (d->flip_state == C4_FLIP_WAIT_START) {
+			d->active_buf = d->pending_buf;
+			d->flip_state = C4_FLIP_IDLE;
+			d->hw_flip_count++;
+			flipped = true;
+			update_ien = true;
+		}
 		active = d->vblank_active;
 		if (active) {
 			d->hw_vsync_count++;
@@ -247,11 +255,26 @@ static irqreturn_t c4_rdma_irq_handler(int irq, void *data)
 				      HRTIMER_MODE_REL);
 		}
 	}
+	/* Program OVL_ADDR at genuine VBLANK (FRAME_END), then wait for SOF latch. */
+	if ((status & RDMA_FRAME_END_INT) &&
+	    d->flip_state == C4_FLIP_WAIT_END && d->ovl_base) {
+		u32 phys = d->pending_buf ? (C4_BASE + C4_BUF1_OFFSET) : C4_BASE;
+
+		writel(phys, d->ovl_base + DISP_REG_OVL_ADDR(d->ovl_layer));
+		d->flip_state = C4_FLIP_WAIT_START;
+		/* Clear any stale SOF latched while vblank was disabled. */
+		if (!d->vblank_active)
+			writel(~(u32)RDMA_FRAME_START_INT,
+			       d->rdma_base + DISP_REG_RDMA_INT_STATUS);
+		update_ien = true;
+	}
+	if (update_ien)
+		c4_rdma_update_ien_locked(d);
 	spin_unlock_irqrestore(&d->vblank_lock, flags);
 
 	if (flipped) {
 		dev_info_once(d->drm.dev,
-			      "C4 hardware OVL0 VBLANK page-flip active (layer=%u)\n",
+			      "C4 hardware OVL0 VBLANK+SOF page-flip active (layer=%u)\n",
 			      d->ovl_layer);
 		wake_up_all(&d->flip_wq);
 	}
@@ -320,7 +343,7 @@ static bool c4_ovl_try_node(struct device *dev, struct c4_display *d,
 	d->ovl_layer = (u32)matched;
 	d->double_buf = true;
 	d->active_buf = 0;
-	d->pending_flip = false;
+	d->flip_state = C4_FLIP_IDLE;
 	d->sync_frames = 2;
 	dev_info(dev, "C4 hardware double-buffering armed: %s L%u buf0=%#x buf1=%#x\n",
 		 path, d->ovl_layer, C4_BASE, C4_BASE + C4_BUF1_OFFSET);
@@ -413,8 +436,8 @@ static int c4_enable_vblank(struct drm_simple_display_pipe *pipe)
 
 	spin_lock_irqsave(&d->vblank_lock, flags);
 	d->vblank_active = true;
-	if (d->rdma_base && d->rdma_irq > 0 && !d->pending_flip)
-		writel(0, d->rdma_base + DISP_REG_RDMA_INT_STATUS);
+	if (d->rdma_base && d->rdma_irq > 0 && d->flip_state != C4_FLIP_WAIT_START)
+		writel(~(u32)RDMA_FRAME_START_INT, d->rdma_base + DISP_REG_RDMA_INT_STATUS);
 	c4_rdma_update_ien_locked(d);
 	delay = (d->rdma_base && d->rdma_irq > 0) ? (d->vsync_ns * 2) : d->vsync_ns;
 	hrtimer_start(&d->vblank_timer, ns_to_ktime(delay), HRTIMER_MODE_REL);
@@ -781,15 +804,15 @@ static void c4_update(struct drm_simple_display_pipe *pipe,
 	use_db = d->double_buf;
 	if (use_db) {
 		/*
-		 * If a previous back-buffer flip has not yet been latched at
-		 * VBLANK, wait so we never overwrite the active scanout buffer.
+		 * Wait until any in-flight flip has been both programmed at
+		 * VBLANK and latched at SOF before reusing the other buffer.
 		 */
-		if (READ_ONCE(d->pending_flip))
+		if (READ_ONCE(d->flip_state) != C4_FLIP_IDLE)
 			wait_event_timeout(d->flip_wq,
-					   !READ_ONCE(d->pending_flip),
+					   READ_ONCE(d->flip_state) == C4_FLIP_IDLE,
 					   msecs_to_jiffies(50));
 		spin_lock_irqsave(&d->vblank_lock, flags);
-		if (d->pending_flip) {
+		if (d->flip_state != C4_FLIP_IDLE) {
 			back_buf = d->pending_buf;
 			d->sync_frames = 2;
 		} else {
@@ -857,14 +880,17 @@ static void c4_update(struct drm_simple_display_pipe *pipe,
 	if (use_db) {
 		spin_lock_irqsave(&d->vblank_lock, flags);
 		d->pending_buf = back_buf;
-		d->pending_flip = true;
+		d->flip_state = C4_FLIP_WAIT_END;
+		/* Clear any stale FRAME_END latched while idle so we never flip mid-scanout. */
+		if (d->rdma_base)
+			writel(~(u32)RDMA_FRAME_END_INT, d->rdma_base + DISP_REG_RDMA_INT_STATUS);
 		c4_rdma_update_ien_locked(d);
 		spin_unlock_irqrestore(&d->vblank_lock, flags);
-		/* On wake from blank, wait 1 VBLANK so the new frame is live before lighting PWM. */
+		/* On wake from blank, wait for VBLANK+SOF so the new frame is live before lighting PWM. */
 		if (pipe->crtc.state->active && !READ_ONCE(d->pwm.active))
 			wait_event_timeout(d->flip_wq,
-					   !READ_ONCE(d->pending_flip),
-					   msecs_to_jiffies(25));
+					   READ_ONCE(d->flip_state) == C4_FLIP_IDLE,
+					   msecs_to_jiffies(40));
 	}
 	/* Re-enable only after a valid post-blank frame has been copied. */
 	if (pipe->crtc.state->active)

@@ -1247,6 +1247,24 @@ void musb_stop(struct musb *musb)
 	 */
 	musb_platform_try_idle(musb, 0);
 }
+EXPORT_SYMBOL_GPL(musb_stop);
+
+static atomic_t c4_musb_role_state = ATOMIC_INIT(-1);
+
+void c4_musb_set_role(int role);
+int c4_musb_get_role(void);
+
+void c4_musb_set_role(int role)
+{
+	atomic_set(&c4_musb_role_state, role);
+}
+EXPORT_SYMBOL_GPL(c4_musb_set_role);
+
+int c4_musb_get_role(void)
+{
+	return atomic_read(&c4_musb_role_state);
+}
+EXPORT_SYMBOL_GPL(c4_musb_get_role);
 
 /*-------------------------------------------------------------------------*/
 
@@ -2345,6 +2363,8 @@ musb_init_controller(struct device *dev, int nIrq, void __iomem *ctrl)
 	musb_writeb = musb_default_writeb;
 	musb_readw = musb_default_readw;
 	musb_writew = musb_default_writew;
+	musb_clearb = musb_default_readb;
+	musb_clearw = musb_default_readw;
 
 	/* The musb_platform_init() call:
 	 *   - adjusts musb->mregs

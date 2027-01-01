@@ -27,8 +27,10 @@ extern void c4_tphy_bc11_switch(bool enable);
 
 #define MT6370_REG_TM_PAS_CODE1		0x107
 #define MT6370_REG_CHG_CTRL1		0x111
+#define MT6370_REG_HIDDEN_DISCHG	0x131
 #define MT6370_REG_HIDDEN_OTG_GATE	0x133
 #define MT6370_REG_HIDDEN_OTG_WA	0x135
+#define MT6370_HIDDEN_DISCHG_MASK	BIT(2)
 #define MT6370_REG_CHG_CTRL2		0x112
 #define MT6370_REG_CHG_CTRL3		0x113
 #define MT6370_REG_CHG_CTRL4		0x114
@@ -282,8 +284,10 @@ static void mt6370_chg_bc12_timeout_func(struct work_struct *work)
 			if (!mt6370_chg_field_get(priv, F_USB_STAT, &usb_stat)) {
 				switch (usb_stat) {
 				case MT6370_USB_STAT_SDP:
-				case MT6370_USB_STAT_SDP_NSTD:
 					priv->psy_usb_type = POWER_SUPPLY_USB_TYPE_SDP;
+					break;
+				case MT6370_USB_STAT_SDP_NSTD:
+					priv->psy_usb_type = POWER_SUPPLY_USB_TYPE_ACA;
 					break;
 				case MT6370_USB_STAT_DCP:
 					priv->psy_usb_type = POWER_SUPPLY_USB_TYPE_DCP;
@@ -324,6 +328,8 @@ static void mt6370_chg_bc12_work_func(struct work_struct *work)
 	case MT6370_ATTACH_STAT_DETACH:
 		cancel_delayed_work(&priv->bc12_timeout_dwork);
 		mt6370_chg_bc12_release_locked(priv);
+		/* Restore 5V MIVR (4.4V) on unplug so next 5V adapter never hits 9V MIVR */
+		mt6370_chg_field_set(priv, F_VMIVR, 4400000);
 		usb_stat = 0;
 		break;
 	case MT6370_ATTACH_STAT_ATTACH_WAIT_FOR_BC12:
@@ -364,8 +370,10 @@ static void mt6370_chg_bc12_work_func(struct work_struct *work)
 
 	switch (usb_stat) {
 	case MT6370_USB_STAT_SDP:
-	case MT6370_USB_STAT_SDP_NSTD:
 		priv->psy_usb_type = POWER_SUPPLY_USB_TYPE_SDP;
+		break;
+	case MT6370_USB_STAT_SDP_NSTD:
+		priv->psy_usb_type = POWER_SUPPLY_USB_TYPE_ACA;
 		break;
 	case MT6370_USB_STAT_DCP:
 		priv->psy_usb_type = POWER_SUPPLY_USB_TYPE_DCP;
@@ -682,6 +690,9 @@ static int mt6370_chg_set_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
 		return mt6370_chg_field_set(priv, F_VOREG, val->intval);
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+		mt6370_chg_field_set(priv, F_ILIM_EN, 0);
+		mt6370_chg_field_set(priv, F_AICR_EN, 1);
+		mt6370_chg_field_set(priv, F_IINLMTSEL, 2);
 		return mt6370_chg_field_set(priv, F_IAICR, val->intval);
 	case POWER_SUPPLY_PROP_INPUT_VOLTAGE_LIMIT:
 		return mt6370_chg_field_set(priv, F_VMIVR, val->intval);
@@ -737,6 +748,7 @@ static const struct power_supply_desc mt6370_chg_psy_desc = {
 	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_SDP) |
 		     BIT(POWER_SUPPLY_USB_TYPE_CDP) |
 		     BIT(POWER_SUPPLY_USB_TYPE_DCP) |
+		     BIT(POWER_SUPPLY_USB_TYPE_ACA) |
 		     BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN),
 };
 
@@ -800,15 +812,45 @@ static int mt6370_chg_otg_enable(struct regulator_dev *rdev)
 static int mt6370_chg_otg_disable(struct regulator_dev *rdev)
 {
 	struct mt6370_priv *priv = rdev_get_drvdata(rdev);
-	int ret;
+	unsigned int uvp_d = 0, dval = 0;
+	int ret, i;
 
 	mt6370_chg_hidden_mode(priv, true);
 	regmap_write(priv->regmap, MT6370_REG_HIDDEN_OTG_GATE, 0x73);
 	ret = regulator_disable_regmap(rdev);
-	msleep(20);
 	regmap_write(priv->regmap, MT6370_REG_HIDDEN_OTG_WA, 0x0f);
+
+	/*
+	 * Stock MT6370 mt6370_enable_discharge: actively bleed OTG residual
+	 * VBUS via hidden reg 0x131 bit 2 until UVP_D asserts so residual 5V
+	 * cannot trigger a false charger attach or wedge TCPC DRP toggling.
+	 */
+	regmap_update_bits(priv->regmap, MT6370_REG_HIDDEN_DISCHG,
+			   MT6370_HIDDEN_DISCHG_MASK,
+			   MT6370_HIDDEN_DISCHG_MASK);
+	for (i = 0; i < 15; i++) {
+		msleep(10);
+		if (!mt6370_chg_field_get(priv, F_UVP_D_STAT, &uvp_d) && uvp_d)
+			break;
+	}
+	msleep(10);
+	regmap_update_bits(priv->regmap, MT6370_REG_HIDDEN_DISCHG,
+			   MT6370_HIDDEN_DISCHG_MASK, 0);
+	for (i = 0; i < 3; i++) {
+		if (!regmap_read(priv->regmap, MT6370_REG_HIDDEN_DISCHG, &dval) &&
+		    !(dval & MT6370_HIDDEN_DISCHG_MASK))
+			break;
+		regmap_update_bits(priv->regmap, MT6370_REG_HIDDEN_DISCHG,
+				   MT6370_HIDDEN_DISCHG_MASK, 0);
+	}
 	mt6370_chg_hidden_mode(priv, false);
-	dev_info(priv->dev, "MT6370 OTG 5V VBUS boost disabled\n");
+
+	mutex_lock(&priv->attach_lock);
+	cancel_delayed_work(&priv->bc12_timeout_dwork);
+	mt6370_chg_bc12_release_locked(priv);
+	mutex_unlock(&priv->attach_lock);
+
+	dev_info(priv->dev, "MT6370 OTG 5V VBUS boost disabled (uvp_d=%u)\n", uvp_d);
 	if (priv->psy)
 		mt6370_chg_pwr_rdy_check(priv);
 	return ret;

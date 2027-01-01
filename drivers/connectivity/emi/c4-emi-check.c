@@ -165,6 +165,9 @@ static int __init c4_factory_protect(const struct c4_range *r,
 #include "consumer.c"
 
 #define MTK_EMIMPU_CLEAR 1
+#define C4_MD_FREE_REGION 8U
+#define C4_MD_MEM_BASE 0x8e000000ULL
+#define C4_MD_MEM_END  0x9dffffffULL
 
 struct c4_prot_span {
 	u64 start;
@@ -206,6 +209,162 @@ static bool __init c4_apc_allows_normal_ram(u32 apc0, u32 apc1)
 	       d9 == NO_PROTECTION;
 }
 
+static void __init c4_log_active_emi_slots(void)
+{
+	u32 slot;
+
+	for (slot = 0; slot < EMI_MPU_REGION_NUM; slot++) {
+		u32 sa = 0, ea = 0, apc0 = 0, apc1 = 0;
+		u64 r_start, r_end;
+
+		if (slot == 31)
+			continue;
+		if (c4_bounds(slot, &sa, &ea) || (!sa && !ea) || sa > ea)
+			continue;
+		if (c4_read_slot_apc(slot, 0, &apc0) || c4_read_slot_apc(slot, 1, &apc1))
+			continue;
+		r_start = (u64)DRAM_OFFSET + ((u64)sa << EMI_MPU_ALIGN_BITS);
+		r_end = (u64)DRAM_OFFSET + (((u64)ea + 1ULL) << EMI_MPU_ALIGN_BITS) - 1ULL;
+		pr_info("C4 emi slot %2u: [%#llx..%#llx] apc=%#x,%#x\n",
+			slot, r_start, r_end, apc0, apc1);
+	}
+}
+
+/*
+ * Probe physical DRAM directly across EMI-MPU using DC CIVAC (clean+invalidate
+ * to PoC) on a still-reserved page before ever handing it to the buddy allocator.
+ */
+static bool __init c4_hw_probe_rw(u64 paddr)
+{
+	unsigned long pfn = paddr >> PAGE_SHIFT;
+	volatile u64 *ptr;
+	u64 orig, r1, r2;
+	const u64 p1 = 0xA55A12345678CAFEULL;
+	const u64 p2 = 0x5AA5EDCBA9873501ULL;
+
+	if (!pfn_is_map_memory(pfn))
+		return false;
+	ptr = (volatile u64 *)page_address(pfn_to_page(pfn));
+	if (!ptr)
+		return false;
+
+	orig = *ptr;
+	*ptr = p1;
+	asm volatile("dc civac, %0\n\tdsb sy\n\tisb\n" :: "r"(ptr) : "memory");
+	r1 = *ptr;
+
+	*ptr = p2;
+	asm volatile("dc civac, %0\n\tdsb sy\n\tisb\n" :: "r"(ptr) : "memory");
+	r2 = *ptr;
+
+	*ptr = orig;
+	asm volatile("dc civac, %0\n\tdsb sy\n\tisb\n" :: "r"(ptr) : "memory");
+	return r1 == p1 && r2 == p2;
+}
+
+/*
+ * MT6765 EMI-MPU enforces lowest-slot-number priority (used by MediaTek's own
+ * ATF AMMS static-free handler on Slot 8). Program Slot 8 with normal Linux RAM
+ * permissions (matching background Slot 31), verify SMC readback bit-for-bit,
+ * and verify live silicon RW across locked Slots 9..18 and Slot 30 before
+ * reclaiming a single page. On any failure, clear Slot 8 and skip mblock-18.
+ */
+static int __init c4_override_md_slot8(u64 base, u64 end)
+{
+	static const u64 probes[] = {
+		0x8e000000ULL, /* Slot 9  (MD RO) */
+		0x8fc00000ULL, /* Slot 15 (MD RO) */
+		0x90800000ULL, /* Slot 14 (MD RO) */
+		0x95000000ULL, /* Slot 10/16 (MD RO) */
+		0x95e00000ULL, /* Slot 30 gap */
+		0x9dfff000ULL, /* End of mblock-18 */
+	};
+	struct arm_smccc_res res;
+	u32 sa = 0, ea = 0, r_apc0 = 0, r_apc1 = 0;
+	u32 apc[EMI_MPU_DGROUP_NUM];
+	u32 start_w, end_w, exp_sa, exp_ea, slot, pass_mask = 0;
+	unsigned int i;
+	int group;
+
+	if (base != C4_MD_MEM_BASE || end != C4_MD_MEM_END)
+		return -EINVAL;
+
+	/* Confirm Slot 8 is currently completely unused */
+	if (c4_bounds(C4_MD_FREE_REGION, &sa, &ea) || sa || ea) {
+		pr_warn("C4 mem: EMI slot %u busy (sa=%#x ea=%#x), skipping override\n",
+			C4_MD_FREE_REGION, sa, ea);
+		return -EBUSY;
+	}
+
+	/* Confirm no higher-priority slot 0..7 overlaps [base, end] */
+	for (slot = 0; slot < C4_MD_FREE_REGION; slot++) {
+		u64 r_start, r_end;
+
+		if (c4_bounds(slot, &sa, &ea) || sa > ea)
+			return -EIO;
+		if (!sa && !ea)
+			continue;
+		r_start = (u64)DRAM_OFFSET + ((u64)sa << EMI_MPU_ALIGN_BITS);
+		r_end = (u64)DRAM_OFFSET + (((u64)ea + 1ULL) << EMI_MPU_ALIGN_BITS) - 1ULL;
+		if (!(r_end < base || r_start > end)) {
+			pr_warn("C4 mem: higher-priority EMI slot %u overlaps modem RAM\n", slot);
+			return -EACCES;
+		}
+	}
+
+	/* Exact normal Linux RAM DMA policy (matching background slot 31, unlocked) */
+	SET_ACCESS_PERMISSION(apc, UNLOCK,
+		FORBIDDEN, FORBIDDEN, FORBIDDEN, FORBIDDEN,
+		FORBIDDEN, FORBIDDEN, NO_PROTECTION, NO_PROTECTION,
+		FORBIDDEN, SEC_R_NSEC_RW, FORBIDDEN, NO_PROTECTION,
+		FORBIDDEN, FORBIDDEN, FORBIDDEN, NO_PROTECTION);
+
+	start_w = (u32)(base >> EMI_MPU_ALIGN_BITS) | (C4_MD_FREE_REGION << 24);
+	end_w = (u32)(end >> EMI_MPU_ALIGN_BITS);
+	for (group = EMI_MPU_DGROUP_NUM - 1; group >= 0; group--) {
+		arm_smccc_smc(MTK_SIP_EMIMPU_CONTROL, MTK_EMIMPU_SET, start_w,
+			      end_w | ((u32)group << 24), apc[group],
+			      0, 0, 0, &res);
+		if (res.a0) {
+			pr_warn("C4 mem: EMI slot %u set group %d failed rc=%lu\n",
+				C4_MD_FREE_REGION, group, res.a0);
+			return -EACCES;
+		}
+	}
+
+	exp_sa = (u32)((base - DRAM_OFFSET) >> EMI_MPU_ALIGN_BITS);
+	exp_ea = (u32)((end - DRAM_OFFSET) >> EMI_MPU_ALIGN_BITS);
+	if (c4_bounds(C4_MD_FREE_REGION, &sa, &ea) || sa != exp_sa || ea != exp_ea ||
+	    c4_read_slot_apc(C4_MD_FREE_REGION, 0, &r_apc0) ||
+	    c4_read_slot_apc(C4_MD_FREE_REGION, 1, &r_apc1) ||
+	    !c4_apc_allows_normal_ram(r_apc0, r_apc1)) {
+		pr_err("C4 mem: EMI slot %u readback mismatch sa=%#x ea=%#x apc=%#x,%#x\n",
+		       C4_MD_FREE_REGION, sa, ea, r_apc0, r_apc1);
+		arm_smccc_smc(MTK_SIP_EMIMPU_CONTROL, MTK_EMIMPU_CLEAR,
+			      C4_MD_FREE_REGION, 0, 0, 0, 0, 0, &res);
+		return -EIO;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(probes); i++) {
+		if (c4_hw_probe_rw(probes[i]))
+			pass_mask |= BIT(i);
+	}
+	if (pass_mask != (BIT(ARRAY_SIZE(probes)) - 1)) {
+		pr_warn("C4 mem: EMI slot %u silicon RW probe incomplete (mask=%#x/%#lx); clearing slot %u\n",
+			C4_MD_FREE_REGION, pass_mask,
+			(unsigned long)(BIT(ARRAY_SIZE(probes)) - 1),
+			C4_MD_FREE_REGION);
+		arm_smccc_smc(MTK_SIP_EMIMPU_CONTROL, MTK_EMIMPU_CLEAR,
+			      C4_MD_FREE_REGION, 0, 0, 0, 0, 0, &res);
+		return -EACCES;
+	}
+
+	pr_notice("C4 mem: armed EMI slot %u [%#llx..%#llx] apc=%#x,%#x (silicon RW verified %u/%u, overrides slots 9..30)\n",
+		  C4_MD_FREE_REGION, base, end, r_apc0, r_apc1,
+		  (unsigned int)ARRAY_SIZE(probes), (unsigned int)ARRAY_SIZE(probes));
+	return 0;
+}
+
 static void __init c4_reclaim_one_md_region(struct device_node *rm_root,
 					    const char *name,
 					    const struct c4_range radio[2])
@@ -215,6 +374,7 @@ static void __init c4_reclaim_one_md_region(struct device_node *rm_root,
 	struct c4_prot_span blocked[EMI_MPU_REGION_NUM];
 	unsigned int n_blocked = 0, i;
 	u32 slot;
+	bool blocked_below_slot8 = false;
 	u64 base, end, paddr;
 	unsigned long freed = 0, skipped = 0;
 
@@ -282,9 +442,17 @@ static void __init c4_reclaim_one_md_region(struct device_node *rm_root,
 			}
 		}
 		/* Locked or restricts any normal-RAM DMA master: exclude span strictly */
+		if (slot <= C4_MD_FREE_REGION)
+			blocked_below_slot8 = true;
 		blocked[n_blocked].start = r_start;
 		blocked[n_blocked].end = r_end;
 		n_blocked++;
+	}
+
+	if (n_blocked && !blocked_below_slot8 &&
+	    base == C4_MD_MEM_BASE && end == C4_MD_MEM_END &&
+	    c4_override_md_slot8(base, end) == 0) {
+		n_blocked = 0;
 	}
 
 	for (paddr = base; paddr <= end; paddr += PAGE_SIZE) {
@@ -326,6 +494,7 @@ static void __init c4_reclaim_unused_md_mem(const struct c4_range radio[2])
 	struct device_node *rm_root;
 	unsigned int i;
 
+	c4_log_active_emi_slots();
 	rm_root = of_find_node_by_path("/reserved-memory");
 	if (!rm_root)
 		return;

@@ -1725,19 +1725,48 @@ static int musb_gadget_vbus_draw(struct usb_gadget *gadget, unsigned mA)
 	return usb_phy_set_power(musb->xceiv, mA);
 }
 
+extern bool c4_tphy_bc11_active(void);
+extern int c4_musb_get_role(void);
+
 static void musb_gadget_work(struct work_struct *work)
 {
+	static unsigned int bc11_wait_retries;
 	struct musb *musb;
 	unsigned long flags;
+	bool defer = false;
 
 	musb = container_of(work, struct musb, gadget_work.work);
 	pm_runtime_get_sync(musb->controller);
 	spin_lock_irqsave(&musb->lock, flags);
-	if (!is_host_active(musb))
-		musb_pullup(musb, musb->softconnect);
+	if (!is_host_active(musb)) {
+		if (musb->softconnect) {
+			/* Wait for MT6370 BC1.2 to finish before asserting D+ pullup */
+			if (c4_tphy_bc11_active() && bc11_wait_retries < 20) {
+				bc11_wait_retries++;
+				defer = true;
+			} else if (musb->port_mode == MUSB_OTG &&
+				   c4_musb_get_role() == 0) {
+				/* Detached (USB_ROLE_NONE): keep pullup off until role->DEVICE */
+				bc11_wait_retries = 0;
+				musb_pullup(musb, 0);
+			} else {
+				bc11_wait_retries = 0;
+				if (!musb_readb(musb->mregs, MUSB_INTRUSBE))
+					musb_start(musb);
+				musb_ep_select(musb->mregs, 0);
+				musb_writeb(musb->mregs, MUSB_FADDR, 0);
+				musb_pullup(musb, 1);
+			}
+		} else {
+			bc11_wait_retries = 0;
+			musb_pullup(musb, 0);
+		}
+	}
 	spin_unlock_irqrestore(&musb->lock, flags);
 	pm_runtime_mark_last_busy(musb->controller);
 	pm_runtime_put_autosuspend(musb->controller);
+	if (defer)
+		schedule_delayed_work(&musb->gadget_work, msecs_to_jiffies(100));
 }
 
 static int musb_gadget_pullup(struct usb_gadget *gadget, int is_on)
@@ -1975,7 +2004,9 @@ static int musb_gadget_start(struct usb_gadget *g,
 	musb_set_state(musb, OTG_STATE_B_IDLE);
 	spin_unlock_irqrestore(&musb->lock, flags);
 
-	musb_start(musb);
+	/* In OTG mode, skip immediate musb_start only while software role is USB_ROLE_NONE. */
+	if (musb->port_mode != MUSB_OTG || c4_musb_get_role() != 0)
+		musb_start(musb);
 
 	/* REVISIT:  funcall to other code, which also
 	 * handles power budgeting ... this way also

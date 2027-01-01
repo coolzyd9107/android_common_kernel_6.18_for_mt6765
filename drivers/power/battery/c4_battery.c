@@ -24,14 +24,21 @@
 #define C4_UNIT_FGCURRENT_NA		314331LL /* 314.331 uA / LSB @ R_FG=10mOhm */
 #define C4_BATT_DESIGN_UAH		1500000  /* 1500 mAh nominal C4 cell */
 
-/* Safe fast-charge setpoints for C4 1500 mAh cell (5V max per stock OVP/PD bounds) */
+/* Stock MT6357 VCDT HV OVP control mask on MT6357_CHR_CON0 (0x0b88) */
+#define C4_MT6357_VCDT_OVP_MASK		0x16
+
+/* Fast-charge setpoints matching stock MT6370/BF66 bounds (PD 9V/2A + 5V DCP/NSTD) */
 #define C4_CHG_SDP_ICL_UA		500000
+#define C4_CHG_NSTD_ICL_UA		1500000
 #define C4_CHG_CDP_ICL_UA		1500000
-#define C4_CHG_DCP_ICL_UA		1500000
+#define C4_CHG_DCP_ICL_UA		2000000
 #define C4_CHG_PD_MAX_ICL_UA		2000000
 #define C4_CHG_DEFAULT_ICHG_UA		900000
-#define C4_CHG_FAST_ICHG_UA		1500000
-#define C4_CHG_CDP_ICHG_UA		1400000
+#define C4_CHG_NSTD_ICHG_UA		1800000
+#define C4_CHG_CDP_ICHG_UA		1800000
+#define C4_CHG_FAST_ICHG_UA		2000000
+#define C4_CHG_MIVR_5V_UV		4400000
+#define C4_CHG_MIVR_9V_UV		8200000
 #define C4_JEITA_NORMAL_CV_UV		4340000
 #define C4_JEITA_WARM_COOL_CV_UV	4240000
 #define C4_JEITA_EXTREME_CV_UV		4100000
@@ -56,6 +63,7 @@ struct monitor {
 	int applied_icl_ua;
 	int applied_ichg_ua;
 	int applied_cv_uv;
+	int applied_mivr_uv;
 	unsigned int curve[C4_CELLS];
 	unsigned int errors;
 	u32 limit_ua;
@@ -328,27 +336,36 @@ static struct power_supply *c4_get_tcpm_psy(struct monitor *m)
 }
 
 /*
- * Apply BC1.2 + USB-C Rp/PD fast-charge IAICR/ICHG and JEITA CV safely to mt6370-charger.
+ * Apply BC1.2 + USB-C Rp/PD (5V & 9V) fast-charge IAICR/ICHG/VMIVR and JEITA
+ * CV to mt6370-charger, verifying live hardware registers so HW resets on
+ * VBUS attach never leave charging stuck at 500 mA.
  */
 static void c4_tune_mt6370_charger(struct monitor *m, const struct c4_sample *s)
 {
 	struct power_supply *chg, *tcpm;
-	union power_supply_propval val = {};
+	union power_supply_propval val = {}, cur = {};
 	int target_icl = C4_CHG_SDP_ICL_UA;
 	int target_ichg = C4_CHG_DEFAULT_ICHG_UA;
 	int target_cv = C4_JEITA_NORMAL_CV_UV;
-	bool updated = false;
-
-	if (!s->present || !s->plugged) {
-		m->applied_icl_ua = 0;
-		m->applied_ichg_ua = 0;
-		m->applied_cv_uv = 0;
-		return;
-	}
+	int target_mivr = C4_CHG_MIVR_5V_UV;
+	bool hv_pd = false, updated = false;
 
 	chg = power_supply_get_by_name("mt6370-charger");
 	if (!chg)
 		return;
+
+	if (!s->present || !s->plugged) {
+		if (m->applied_mivr_uv && m->applied_mivr_uv != C4_CHG_MIVR_5V_UV) {
+			val.intval = C4_CHG_MIVR_5V_UV;
+			power_supply_set_property(chg, POWER_SUPPLY_PROP_INPUT_VOLTAGE_LIMIT, &val);
+		}
+		m->applied_icl_ua = 0;
+		m->applied_ichg_ua = 0;
+		m->applied_cv_uv = 0;
+		m->applied_mivr_uv = 0;
+		power_supply_put(chg);
+		return;
+	}
 
 	if (!power_supply_get_property(chg, POWER_SUPPLY_PROP_USB_TYPE, &val)) {
 		if (val.intval == POWER_SUPPLY_USB_TYPE_DCP) {
@@ -357,23 +374,37 @@ static void c4_tune_mt6370_charger(struct monitor *m, const struct c4_sample *s)
 		} else if (val.intval == POWER_SUPPLY_USB_TYPE_CDP) {
 			target_icl = max(target_icl, C4_CHG_CDP_ICL_UA);
 			target_ichg = max(target_ichg, C4_CHG_CDP_ICHG_UA);
+		} else if (val.intval == POWER_SUPPLY_USB_TYPE_ACA) {
+			target_icl = max(target_icl, C4_CHG_NSTD_ICL_UA);
+			target_ichg = max(target_ichg, C4_CHG_NSTD_ICHG_UA);
 		}
 	}
 
 	tcpm = c4_get_tcpm_psy(m);
 	if (tcpm) {
-		union power_supply_propval on = {}, cmax = {};
+		union power_supply_propval on = {}, cmax = {}, vmax = {};
 
 		if (!power_supply_get_property(tcpm, POWER_SUPPLY_PROP_ONLINE, &on) &&
-		    on.intval &&
-		    !power_supply_get_property(tcpm, POWER_SUPPLY_PROP_CURRENT_MAX, &cmax) &&
-		    cmax.intval >= 1000000) {
-			int tcpm_icl = clamp(cmax.intval, C4_CHG_SDP_ICL_UA,
-					     C4_CHG_PD_MAX_ICL_UA);
-			target_icl = max(target_icl, tcpm_icl);
-			target_ichg = max(target_ichg, C4_CHG_FAST_ICHG_UA);
+		    on.intval) {
+			if (!power_supply_get_property(tcpm, POWER_SUPPLY_PROP_VOLTAGE_MAX, &vmax) &&
+			    vmax.intval >= 7000000)
+				hv_pd = true;
+			if (!power_supply_get_property(tcpm, POWER_SUPPLY_PROP_CURRENT_MAX, &cmax) &&
+			    cmax.intval >= 1000000) {
+				int tcpm_icl = clamp(cmax.intval, C4_CHG_SDP_ICL_UA,
+						     C4_CHG_PD_MAX_ICL_UA);
+				target_icl = max(target_icl, tcpm_icl);
+				target_ichg = max(target_ichg, C4_CHG_FAST_ICHG_UA);
+			}
 		}
 		power_supply_put(tcpm);
+	}
+
+	if (s->vbus_uv >= 7000000)
+		hv_pd = true;
+	if (hv_pd) {
+		target_mivr = C4_CHG_MIVR_9V_UV;
+		target_ichg = max(target_ichg, C4_CHG_FAST_ICHG_UA);
 	}
 
 	/* JEITA thermal derating for 1500 mAh LiPo safety */
@@ -389,7 +420,18 @@ static void c4_tune_mt6370_charger(struct monitor *m, const struct c4_sample *s)
 		}
 	}
 
-	if (m->applied_icl_ua != target_icl) {
+	/* Program VMIVR first so 9V <-> 5V transitions never trip stale MIVR */
+	if (power_supply_get_property(chg, POWER_SUPPLY_PROP_INPUT_VOLTAGE_LIMIT, &cur) ||
+	    cur.intval != target_mivr || m->applied_mivr_uv != target_mivr) {
+		val.intval = target_mivr;
+		if (!power_supply_set_property(chg, POWER_SUPPLY_PROP_INPUT_VOLTAGE_LIMIT, &val)) {
+			m->applied_mivr_uv = target_mivr;
+			updated = true;
+		}
+	}
+
+	if (power_supply_get_property(chg, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, &cur) ||
+	    cur.intval != target_icl || m->applied_icl_ua != target_icl) {
 		val.intval = target_icl;
 		if (!power_supply_set_property(chg, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, &val)) {
 			m->applied_icl_ua = target_icl;
@@ -397,7 +439,8 @@ static void c4_tune_mt6370_charger(struct monitor *m, const struct c4_sample *s)
 		}
 	}
 
-	if (m->applied_ichg_ua != target_ichg) {
+	if (power_supply_get_property(chg, POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT, &cur) ||
+	    cur.intval != target_ichg || m->applied_ichg_ua != target_ichg) {
 		val.intval = target_ichg;
 		if (!power_supply_set_property(chg, POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT, &val)) {
 			m->applied_ichg_ua = target_ichg;
@@ -405,7 +448,8 @@ static void c4_tune_mt6370_charger(struct monitor *m, const struct c4_sample *s)
 		}
 	}
 
-	if (m->applied_cv_uv != target_cv) {
+	if (power_supply_get_property(chg, POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE, &cur) ||
+	    cur.intval != target_cv || m->applied_cv_uv != target_cv) {
 		val.intval = target_cv;
 		if (!power_supply_set_property(chg, POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE, &val)) {
 			m->applied_cv_uv = target_cv;
@@ -651,6 +695,20 @@ static int c4_probe(struct platform_device *p)
 	m->dev = &p->dev;
 	platform_set_drvdata(p, m);
 	INIT_DELAYED_WORK(&m->work, c4_measure);
+	/*
+	 * Disable MT6357 VCDT 7V HV OVP (stock mtk_chg_enable_vbus_ovp(false))
+	 * so PD 9V VBUS does not trip MT6357 VCDT_HV_DET; MT6371's 14V OVP remains active.
+	 */
+	{
+		unsigned int chr_before = 0, chr_after = 0;
+
+		regmap_read(m->map, MT6357_CHR_CON0, &chr_before);
+		regmap_update_bits(m->map, MT6357_CHR_CON0,
+				   C4_MT6357_VCDT_OVP_MASK, 0);
+		regmap_read(m->map, MT6357_CHR_CON0, &chr_after);
+		dev_notice(m->dev, "C4 MT6357 VCDT HV OVP off for PD 9V (CHR_CON0 0x%04x -> 0x%04x)\n",
+			   chr_before, chr_after);
+	}
 	m->calibrated = c4_calibration(m->map, m->elr);
 	ret = refresh(m);
 	if (ret)

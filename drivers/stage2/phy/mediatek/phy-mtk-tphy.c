@@ -968,8 +968,15 @@ static void u2_phy_instance_set_mode(struct mtk_tphy *tphy,
 			       P2C_RG_SESSEND | P2C_RG_IDPULLUP;
 			break;
 		case PHY_MODE_USB_OTG:
-			tmp &= ~(P2C_FORCE_IDDIG | P2C_RG_IDDIG);
-			tmp |= P2C_FORCE_OTG_MASK;
+			/*
+			 * Idle/detached (USB_ROLE_NONE): force B-device IDDIG=1
+			 * and SESSEND=1 while clearing VBUSVALID/BVALID/AVALID
+			 * so a floating ID=0 can never look like A-HOST.
+			 */
+			tmp &= ~(P2C_RG_VBUSVALID | P2C_RG_BVALID |
+				 P2C_RG_AVALID | P2C_RG_IDPULLUP);
+			tmp |= P2C_FORCE_OTG_MASK | P2C_FORCE_IDDIG |
+			       P2C_RG_IDDIG | P2C_RG_SESSEND;
 			break;
 		default:
 			return;
@@ -1498,8 +1505,10 @@ static int mtk_phy_set_mode(struct phy *phy, enum phy_mode mode, int submode)
 }
 
 void c4_tphy_bc11_switch(bool enable);
+bool c4_tphy_bc11_active(void);
 static DEFINE_MUTEX(c4_bc11_lock);
 static struct mtk_phy_instance *c4_u2_bc11_inst;
+static atomic_t c4_bc11_active_flag = ATOMIC_INIT(0);
 
 void c4_tphy_bc11_switch(bool enable)
 {
@@ -1507,6 +1516,7 @@ void c4_tphy_bc11_switch(bool enable)
 	void __iomem *com;
 
 	mutex_lock(&c4_bc11_lock);
+	atomic_set(&c4_bc11_active_flag, enable ? 1 : 0);
 	inst = c4_u2_bc11_inst;
 	if (!inst || !inst->u2_banks.com) {
 		mutex_unlock(&c4_bc11_lock);
@@ -1523,6 +1533,12 @@ void c4_tphy_bc11_switch(bool enable)
 	mutex_unlock(&c4_bc11_lock);
 }
 EXPORT_SYMBOL_GPL(c4_tphy_bc11_switch);
+
+bool c4_tphy_bc11_active(void)
+{
+	return atomic_read(&c4_bc11_active_flag) != 0;
+}
+EXPORT_SYMBOL_GPL(c4_tphy_bc11_active);
 
 static struct phy *mtk_phy_xlate(struct device *dev,
 					const struct of_phandle_args *args)

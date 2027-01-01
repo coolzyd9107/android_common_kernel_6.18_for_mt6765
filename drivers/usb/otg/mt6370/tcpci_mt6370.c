@@ -19,6 +19,9 @@
 #include <linux/usb/tcpci.h>
 #include <linux/usb/tcpm.h>
 
+#define MT6370_REG_BMC_CTRL0		0x87
+#define MT6370_REG_BMC_CTRL1		0x88
+#define MT6370_REG_BMC_RESET		0x8D
 #define MT6370_REG_BMCIO_RXDZSEL	0x93
 #define MT6370_REG_MT_INT		0x98
 #define MT6370_REG_MT_MASK		0x99
@@ -26,6 +29,8 @@
 #define MT6370_REG_SYSCTRL8		0x9B
 
 #define MT6370_AUTOIDLE_MASK		BIT(3)
+#define MT6370_SYSCTRL8_IDLE		0x38
+#define MT6370_SYSCTRL8_ACTIVE		0x30
 
 #define MT6370_VENDOR_ID		0x29CF
 #define MT6370_TCPC_DID_A		0x2170
@@ -35,6 +40,8 @@ struct mt6370_priv {
 	struct regulator *vbus;
 	struct tcpci *tcpci;
 	struct tcpci_data tcpci_data;
+	bool vconn_en;
+	bool pd_rx_en;
 };
 
 static const struct reg_sequence mt6370_reg_init[] = {
@@ -57,7 +64,7 @@ static const struct reg_sequence mt6370_reg_init[] = {
 	REG_SEQ(0x99, 0x00, 0),
 	REG_SEQ(0x9A, 0x00, 0),
 	REG_SEQ(0x93, 0x80, 0),
-	REG_SEQ(0x9B, 0x38, 1000),
+	REG_SEQ(0x9B, MT6370_SYSCTRL8_IDLE, 1000),
 };
 
 static int mt6370_tcpc_init(struct tcpci *tcpci, struct tcpci_data *data)
@@ -150,12 +157,68 @@ static void mt6370_tcpc_tune_bmc_rx(struct mt6370_priv *priv, u8 cc_stat)
 	regmap_write(rmap, MT6370_REG_BMCIO_RXDZSEL, rp_def_only ? 0x81 : 0x80);
 }
 
+static int mt6370_tcpc_update_autoidle(struct mt6370_priv *priv)
+{
+	bool active = priv->vconn_en || priv->pd_rx_en;
+
+	return regmap_write(priv->tcpci_data.regmap, MT6370_REG_SYSCTRL8,
+			    active ? MT6370_SYSCTRL8_ACTIVE :
+				     MT6370_SYSCTRL8_IDLE);
+}
+
+/*
+ * Match stock MT6370 mt6370_set_rx_enable / mt6370_swreset_bmc sequence so
+ * BMC RX stays awake and clean across PD 5V/9V transitions and cable replugs.
+ */
+int mt6370_tcpc_set_pd_rx_vendor(struct tcpci *tcpci, struct tcpci_data *data,
+				 bool enable);
+
+int mt6370_tcpc_set_pd_rx_vendor(struct tcpci *tcpci, struct tcpci_data *data,
+				 bool enable)
+{
+	struct mt6370_priv *priv = container_of(data, struct mt6370_priv,
+						tcpci_data);
+	struct regmap *rmap = data->regmap;
+	u16 clr = TCPC_ALERT_RX_STATUS | TCPC_ALERT_RX_HARD_RST |
+		  TCPC_ALERT_RX_BUF_OVF;
+	int ret;
+
+	(void)tcpci;
+	if (enable) {
+		priv->pd_rx_en = true;
+		ret = mt6370_tcpc_update_autoidle(priv);
+		if (ret)
+			return ret;
+		ret = regmap_write(rmap, MT6370_REG_BMC_CTRL0, 0xCE);
+		if (ret)
+			return ret;
+		return regmap_write(rmap, MT6370_REG_BMC_CTRL1, 0x54);
+	}
+
+	/* Disable RX: reset BMC RX state machine, double-clear 0x040C, restore idle */
+	regmap_write(rmap, MT6370_REG_BMC_RESET, 0x00);
+	usleep_range(1000, 1500);
+	regmap_write(rmap, MT6370_REG_BMC_RESET, 0x01);
+
+	regmap_raw_write(rmap, TCPC_ALERT, &clr, sizeof(clr));
+	regmap_raw_write(rmap, TCPC_ALERT, &clr, sizeof(clr));
+
+	regmap_write(rmap, MT6370_REG_BMC_CTRL0, 0x8C);
+	regmap_write(rmap, MT6370_REG_BMC_CTRL1, 0x10);
+
+	priv->pd_rx_en = false;
+	return mt6370_tcpc_update_autoidle(priv);
+}
+
 static int mt6370_tcpc_set_vconn(struct tcpci *tcpci, struct tcpci_data *data,
 				 bool enable)
 {
-	return regmap_update_bits(data->regmap, MT6370_REG_SYSCTRL8,
-				  MT6370_AUTOIDLE_MASK,
-				  enable ? 0 : MT6370_AUTOIDLE_MASK);
+	struct mt6370_priv *priv = container_of(data, struct mt6370_priv,
+						tcpci_data);
+
+	(void)tcpci;
+	priv->vconn_en = enable;
+	return mt6370_tcpc_update_autoidle(priv);
 }
 
 static int mt6370_tcpc_set_vbus(struct tcpci *tcpci, struct tcpci_data *data,
@@ -184,24 +247,30 @@ static irqreturn_t mt6370_irq_handler(int irq, void *dev_id)
 	struct regmap *rmap = priv->tcpci_data.regmap;
 	u16 alert = 0;
 	unsigned int status = 0, mt_int = 0;
+	bool handled = false;
+	irqreturn_t ret;
 
-	if (!regmap_read(rmap, MT6370_REG_MT_INT, &mt_int) && mt_int)
+	if (!regmap_read(rmap, MT6370_REG_MT_INT, &mt_int) && mt_int) {
 		regmap_write(rmap, MT6370_REG_MT_INT, mt_int);
+		handled = true;
+	}
 
 	if (!regmap_raw_read(rmap, TCPC_ALERT, &alert, sizeof(alert)) &&
 	    (alert & TCPC_ALERT_CC_STATUS)) {
 		if (!regmap_read(rmap, TCPC_CC_STATUS, &status)) {
-			if (status & TCPC_CC_STATUS_TOGGLING) {
+			if ((status & TCPC_CC_STATUS_TOGGLING) && !(status & 0x0f)) {
 				u16 clr = TCPC_ALERT_CC_STATUS;
 
 				regmap_raw_write(rmap, TCPC_ALERT, &clr, sizeof(clr));
+				handled = true;
 			} else {
 				mt6370_tcpc_tune_bmc_rx(priv, (u8)status);
 			}
 		}
 	}
 
-	return tcpci_irq(priv->tcpci);
+	ret = tcpci_irq(priv->tcpci);
+	return (ret == IRQ_HANDLED || handled) ? IRQ_HANDLED : IRQ_NONE;
 }
 
 static int mt6370_check_vendor_info(struct mt6370_priv *priv)

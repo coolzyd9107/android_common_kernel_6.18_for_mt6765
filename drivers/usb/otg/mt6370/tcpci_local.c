@@ -29,6 +29,12 @@
 #define	VPPS_VALID_MIN_MV			100
 #define	VSINKDISCONNECT_PD_MIN_PERCENT		90
 #define	VPPS_SHUTDOWN_MIN_PERCENT		85
+#define	TCPC_ALERT_RX_MASK			(TCPC_ALERT_RX_STATUS | TCPC_ALERT_RX_BUF_OVF)
+#define	TCPCI_IRQ_MAX_LOOPS			16
+
+struct tcpci;
+int mt6370_tcpc_set_pd_rx_vendor(struct tcpci *tcpci, struct tcpci_data *data,
+				 bool enable);
 
 struct tcpci {
 	struct device *dev;
@@ -469,6 +475,9 @@ static int tcpci_set_pd_rx(struct tcpc_dev *tcpc, bool enable)
 	int ret;
 
 	if (enable) {
+		ret = mt6370_tcpc_set_pd_rx_vendor(tcpci, tcpci->data, true);
+		if (ret < 0)
+			return ret;
 		reg = TCPC_RX_DETECT_SOP | TCPC_RX_DETECT_HARD_RESET;
 		if (tcpci->data->cable_comm_capable)
 			reg |= TCPC_RX_DETECT_SOP1;
@@ -476,6 +485,9 @@ static int tcpci_set_pd_rx(struct tcpc_dev *tcpc, bool enable)
 	ret = regmap_write(tcpci->regmap, TCPC_RX_DETECT, reg);
 	if (ret < 0)
 		return ret;
+
+	if (!enable)
+		return mt6370_tcpc_set_pd_rx_vendor(tcpci, tcpci->data, false);
 
 	return 0;
 }
@@ -700,18 +712,25 @@ static int tcpci_init(struct tcpc_dev *tcpc)
 
 irqreturn_t tcpci_irq(struct tcpci *tcpci)
 {
-	u16 status;
+	u16 status = 0;
 	int ret;
 	int irq_ret;
+	int loops = 0;
 	unsigned int raw;
 
-	tcpci_read16(tcpci, TCPC_ALERT, &status);
+	ret = tcpci_read16(tcpci, TCPC_ALERT, &status);
+	if (ret < 0)
+		return IRQ_NONE;
 	irq_ret = status & tcpci->alert_mask;
+	if (!status)
+		return IRQ_NONE;
 
 process_status:
 	/*
-	 * Clear alert status for everything except RX_STATUS, which shouldn't
-	 * be cleared until we have successfully retrieved message.
+	 * Clear alert status for everything except RX_STATUS and RX_BUF_OVF.
+	 * On MT6370/MT6371 (matching stock mt6370_tcpc_get_message), RX_BUF_OVF
+	 * stays latched until cleared together with RX_STATUS (0x0404) after
+	 * draining the RX FIFO; clearing them separately causes an infinite loop.
 	 */
 	if (status & TCPC_ALERT_FAULT) {
 		unsigned int fault = 0;
@@ -720,9 +739,9 @@ process_status:
 			regmap_write(tcpci->regmap, TCPC_FAULT_STATUS, fault);
 	}
 
-	if (status & ~TCPC_ALERT_RX_STATUS)
+	if (status & ~TCPC_ALERT_RX_MASK)
 		tcpci_write16(tcpci, TCPC_ALERT,
-			      status & ~TCPC_ALERT_RX_STATUS);
+			      status & ~TCPC_ALERT_RX_MASK);
 
 	if (status & TCPC_ALERT_CC_STATUS)
 		tcpm_cc_change(tcpci->port);
@@ -740,36 +759,32 @@ process_status:
 	}
 
 	if (status & TCPC_ALERT_RX_STATUS) {
-		struct pd_message msg;
-		unsigned int cnt, payload_cnt;
-		u16 header;
+		struct pd_message msg = {};
+		unsigned int cnt = 0, payload_cnt = 0;
+		u16 header = 0;
+		int rx_ret;
 
-		regmap_read(tcpci->regmap, TCPC_RX_BYTE_CNT, &cnt);
-		/*
-		 * 'cnt' corresponds to READABLE_BYTE_COUNT in section 4.4.14
-		 * of the TCPCI spec [Rev 2.0 Ver 1.0 October 2017] and is
-		 * defined in table 4-36 as one greater than the number of
-		 * bytes received. And that number includes the header. So:
-		 */
-		if (cnt > 3)
-			payload_cnt = cnt - (1 + sizeof(msg.header));
-		else
-			payload_cnt = 0;
+		rx_ret = regmap_read(tcpci->regmap, TCPC_RX_BYTE_CNT, &cnt);
+		if (!rx_ret) {
+			if (cnt > 3)
+				payload_cnt = cnt - (1 + sizeof(msg.header));
+			rx_ret = tcpci_read16(tcpci, TCPC_RX_HDR, &header);
+			msg.header = cpu_to_le16(header);
+			if (!rx_ret && payload_cnt > 0) {
+				if (WARN_ON(payload_cnt > sizeof(msg.payload)))
+					payload_cnt = sizeof(msg.payload);
+				rx_ret = regmap_raw_read(tcpci->regmap, TCPC_RX_DATA,
+							 &msg.payload, payload_cnt);
+			}
+		}
 
-		tcpci_read16(tcpci, TCPC_RX_HDR, &header);
-		msg.header = cpu_to_le16(header);
+		/* Read complete, clear RX_STATUS and RX_BUF_OVF (0x0404) together */
+		tcpci_write16(tcpci, TCPC_ALERT, TCPC_ALERT_RX_MASK);
 
-		if (WARN_ON(payload_cnt > sizeof(msg.payload)))
-			payload_cnt = sizeof(msg.payload);
-
-		if (payload_cnt > 0)
-			regmap_raw_read(tcpci->regmap, TCPC_RX_DATA,
-					&msg.payload, payload_cnt);
-
-		/* Read complete, clear RX status alert bit */
-		tcpci_write16(tcpci, TCPC_ALERT, TCPC_ALERT_RX_STATUS);
-
-		tcpm_pd_receive(tcpci->port, &msg, TCPC_TX_SOP);
+		if (!rx_ret && cnt >= 3)
+			tcpm_pd_receive(tcpci->port, &msg, TCPC_TX_SOP);
+	} else if (status & TCPC_ALERT_RX_BUF_OVF) {
+		tcpci_write16(tcpci, TCPC_ALERT, TCPC_ALERT_RX_MASK);
 	}
 
 	if (tcpci->data->vbus_vsafe0v && (status & TCPC_ALERT_EXTENDED_STATUS)) {
@@ -788,10 +803,15 @@ process_status:
 	else if (status & TCPC_ALERT_TX_FAILED)
 		tcpm_pd_transmit_complete(tcpci->port, TCPC_TX_FAILED);
 
-	tcpci_read16(tcpci, TCPC_ALERT, &status);
-
-	if (status & tcpci->alert_mask)
-		goto process_status;
+	ret = tcpci_read16(tcpci, TCPC_ALERT, &status);
+	if (!ret && (status & tcpci->alert_mask)) {
+		if (++loops < TCPCI_IRQ_MAX_LOOPS)
+			goto process_status;
+		dev_warn_ratelimited(tcpci->dev,
+				     "TCPC alert stuck (status=0x%04x), force-clearing\n",
+				     status);
+		tcpci_write16(tcpci, TCPC_ALERT, status);
+	}
 
 	return IRQ_RETVAL(irq_ret);
 }

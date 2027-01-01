@@ -3136,7 +3136,7 @@
 
 				connector {
 					op-sink-microwatt = <0x4c4b40>;
-					sink-pdos = <0x2601912c>;
+					sink-pdos = <0x2601912c 0x0002d0c8>;
 					source-pdos = <0x26019032>;
 					try-power-role = "sink";
 					data-role = "dual";
